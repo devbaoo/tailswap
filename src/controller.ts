@@ -2520,7 +2520,9 @@ export class Controller {
 
       const parsed = parseClaudeJsonOutput(execRes.stdout);
       if (parsed?.sessionId) sessionId = parsed.sessionId;
-      const resultText = redactAll((parsed?.result ?? execRes.stdout.trim()) || execRes.stderr.trim());
+      // Never leak raw stream-json metadata (e.g. {"type":"system","subtype":"init",...}) as user-visible output.
+      const rawFallback = parsed ? '' : execRes.stdout.trim();
+      const resultText = redactAll((parsed?.result ?? rawFallback) || execRes.stderr.trim());
       const isError = Boolean(execRes.timedOut || parsed?.isError || (execRes.code !== 0 && execRes.code !== null));
 
       if (!isError) {
@@ -2655,6 +2657,7 @@ export class Controller {
       let stdoutTail = '';
       let lineBuf = '';
       let lastResultLine = '';
+      let lastAssistantLine = '';
       let lastSessionLine = '';
       let stderr = '';
       let done = false;
@@ -2665,7 +2668,8 @@ export class Controller {
         if (idleTimer) clearTimeout(idleTimer);
         clearTimeout(hardTimer);
         if (lineBuf.trim()) inspectLine(lineBuf);
-        const finalStdout = lastResultLine || lastSessionLine || stdoutTail;
+        const parts = [lastSessionLine, lastAssistantLine, lastResultLine].filter(Boolean);
+        const finalStdout = parts.length > 0 ? parts.join('\n') : stdoutTail;
         resolve({ stdout: finalStdout, stderr, code, timedOut });
       };
       const killChild = () => {
@@ -2695,6 +2699,8 @@ export class Controller {
         if (!s.startsWith('{') || !s.endsWith('}')) return;
         if (s.includes('"type":"result"') || s.includes('"type": "result"') || s.includes('"result":')) {
           lastResultLine = s;
+        } else if (s.includes('"type":"assistant"') || s.includes('"type": "assistant"')) {
+          if (s.includes('"type":"text"') || s.includes('"type": "text"')) lastAssistantLine = s;
         } else if (!lastSessionLine && s.includes('"session_id"')) {
           lastSessionLine = s;
         }
@@ -2812,34 +2818,60 @@ export function formatStreamProgressEvent(rawLine: string, cwd?: string): string
   return undefined;
 }
 
+function extractAssistantText(o: Record<string, unknown>): string | undefined {
+  if (o.type !== 'assistant') return undefined;
+  const msg = o.message as { content?: unknown } | undefined;
+  if (!msg || !Array.isArray(msg.content)) return undefined;
+  const texts: string[] = [];
+  for (const block of msg.content) {
+    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      const t = (block as { text?: unknown }).text;
+      if (typeof t === 'string' && t.trim()) texts.push(t.trim());
+    }
+  }
+  return texts.length > 0 ? texts.join('\n') : undefined;
+}
+
 function parseClaudeJsonOutput(
   stdout: string,
 ): { result?: string; sessionId?: string; isError?: boolean; costUsd?: number; durationMs?: number } | undefined {
   const trimmed = stdout.trim();
   if (!trimmed) return undefined;
   const candidates = [trimmed, ...trimmed.split(/\r?\n/).reverse()];
-  let fallback: { result?: string; sessionId?: string; isError?: boolean; costUsd?: number; durationMs?: number } | undefined;
+  let fallbackSessionId: string | undefined;
+  let fallbackAssistantText: string | undefined;
+  let sawStreamJson = false;
   for (const line of candidates) {
     const s = line.trim();
     if (!s.startsWith('{') || !s.endsWith('}')) continue;
     try {
       const o = JSON.parse(s) as Record<string, unknown>;
-      if (o && typeof o === 'object' && ('result' in o || 'session_id' in o || 'is_error' in o)) {
-        const entry = {
-          result: typeof o.result === 'string' ? o.result : undefined,
-          sessionId: typeof o.session_id === 'string' && o.session_id ? o.session_id : undefined,
+      if (!o || typeof o !== 'object') continue;
+      if (typeof o.session_id === 'string' && o.session_id) fallbackSessionId ??= o.session_id;
+      if (o.type === 'system' || o.type === 'assistant' || o.type === 'user' || o.type === 'result') sawStreamJson = true;
+      const assistantText = extractAssistantText(o);
+      if (assistantText) fallbackAssistantText ??= assistantText;
+      if (o.type === 'result' || 'result' in o) {
+        return {
+          result: typeof o.result === 'string' ? o.result : fallbackAssistantText,
+          sessionId: (typeof o.session_id === 'string' && o.session_id) || fallbackSessionId,
           isError: o.is_error === true,
           costUsd: typeof o.total_cost_usd === 'number' ? o.total_cost_usd : undefined,
           durationMs: typeof o.duration_ms === 'number' ? o.duration_ms : undefined,
         };
-        if (o.type === 'result' || 'result' in o) return entry;
-        fallback ??= entry;
       }
     } catch {
       /* try next candidate */
     }
   }
-  return fallback;
+  if (sawStreamJson || fallbackSessionId || fallbackAssistantText) {
+    return {
+      result: fallbackAssistantText,
+      sessionId: fallbackSessionId,
+      isError: false,
+    };
+  }
+  return undefined;
 }
 
 function readPluginVersion(): string {

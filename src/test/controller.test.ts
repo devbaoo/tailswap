@@ -1041,4 +1041,46 @@ test('formatStreamProgressEvent produces crisp relative progress lines for tool 
   assert.equal(formatStreamProgressEvent('{"type":"system","subtype":"init"}', cwd), undefined);
 });
 
+test('runClaudePrompt never leaks raw system/init JSON when CLI times out or omits result frame', async () => {
+  const dirs = makeDirs('no-init-leak');
+  const initOnly = JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-init-only', tools: ['Bash'] });
+  const initWithAssistant = [
+    initOnly,
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Rendered 30 frames so far.' }] } }),
+  ].join('\n');
+
+  let callIdx = 0;
+  const ctrl = new Controller({
+    dataDir: dirs.dataDir,
+    claudeConfigDir: dirs.claudeDir,
+    homeDir: dirs.homeDir,
+    keyProtector: new FileKeyProtector(),
+    runClaudeCli: async () => {
+      callIdx++;
+      if (callIdx === 1) {
+        return { stdout: initOnly, stderr: '', code: null, timedOut: true };
+      }
+      return { stdout: initWithAssistant, stderr: '', code: 0, timedOut: false };
+    },
+  });
+  await ctrl.init({ daemon: false });
+  try {
+    await ctrl.addAccountWithToken(TOKEN_A, 'Alpha', { interactive: false });
+
+    const r1 = await ctrl.runClaudePrompt({ prompt: 'render video', model: 'opus', cwd: dirs.dataDir });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.sessionId, 'sess-init-only');
+    assert.equal(r1.result, '');
+    assert.match(r1.error ?? '', /timed out/i);
+    assert.ok(!r1.result.includes('"subtype":"init"'));
+
+    const r2 = await ctrl.runClaudePrompt({ prompt: 'check status', model: 'opus', cwd: dirs.dataDir });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.sessionId, 'sess-init-only');
+    assert.equal(r2.result, 'Rendered 30 frames so far.');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
 

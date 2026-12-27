@@ -237,7 +237,11 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
               writeChunk({ reasoning_content: `${redactTokens(line)}\n` }, null);
             },
           });
-          const text = redactTokens(runRes.result || runRes.error || '(empty response)');
+          const text = redactTokens(
+            runRes.ok
+              ? runRes.result || '(empty response)'
+              : runRes.error || runRes.result || 'Claude CLI failed without a response.',
+          );
           writeChunk({ content: text }, null);
           writeChunk({}, 'stop');
           if (!res.writableEnded && !res.destroyed) {
@@ -260,7 +264,11 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
 
       try {
         const runRes = await controller.runClaudePrompt({ prompt, model: cliModel, cwd, effort });
-        const text = redactTokens(runRes.result || runRes.error || '');
+        const text = redactTokens(
+          runRes.ok
+            ? runRes.result || ''
+            : runRes.error || runRes.result || 'Claude CLI failed without a response.',
+        );
         sendJson(200, {
           id,
           object: 'chat.completion',
