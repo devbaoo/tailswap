@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, spawn } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -255,6 +255,7 @@ export interface ClaudeCliExecResult {
   stderr: string;
   code: number | null;
   timedOut?: boolean;
+  timedOutReason?: 'idle' | 'hard';
 }
 
 export type ClaudeCliRunner = (opts: {
@@ -2611,7 +2612,10 @@ export class Controller {
         durationMs: parsed?.durationMs,
         usage: parsed?.usage,
         error: execRes.timedOut
-          ? `Claude CLI timed out after ${timeoutSec}s of inactivity.`
+          ? (execRes.timedOutReason === 'hard'
+              ? 'Claude CLI reached the 90-minute safety ceiling'
+              : `Claude CLI timed out after ${timeoutSec}s of inactivity`) +
+            (sessionId ? ' (session saved — reply "continue" to resume seamlessly).' : '.')
           : redactAll(resultText || `Claude CLI exited with code ${execRes.code ?? 'unknown'}`),
       };
     }
@@ -2672,7 +2676,7 @@ export class Controller {
       let stderr = '';
       let done = false;
       let idleTimer: NodeJS.Timeout | undefined;
-      const finish = (code: number | null, timedOut = false) => {
+      const finish = (code: number | null, timedOut = false, timedOutReason?: 'idle' | 'hard') => {
         if (done) return;
         done = true;
         if (idleTimer) clearTimeout(idleTimer);
@@ -2680,26 +2684,43 @@ export class Controller {
         if (lineBuf.trim()) inspectLine(lineBuf);
         const parts = [lastSessionLine, lastAssistantLine, lastResultLine].filter(Boolean);
         const finalStdout = parts.length > 0 ? parts.join('\n') : stdoutTail;
-        resolve({ stdout: finalStdout, stderr, code, timedOut });
+        resolve({ stdout: finalStdout, stderr, code, timedOut, timedOutReason });
       };
-      const killChild = () => {
+      const killChild = (reason: 'idle' | 'hard') => {
         try {
           child.kill();
         } catch {
           /* ignore */
         }
-        finish(null, true);
+        finish(null, true, reason);
       };
-      // Inactivity watchdog: resets on every stream-json event so active multi-step tasks
-      // (e.g. L4->L7) are never killed while making progress, while truly stuck runs still time out.
+      // Inactivity watchdog: resets on every stream-json event. If 300s pass silently,
+      // check whether a subprocess (e.g. Blender, Python/SAM2, pip, FFmpeg) is still running
+      // before killing—so heavy renders/installs are never interrupted mid-work.
       const resetIdleTimer = () => {
         if (done) return;
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(killChild, opts.timeoutMs);
+        idleTimer = setTimeout(() => {
+          if (done) return;
+          const pid = child.pid;
+          if (pid && pid > 0) {
+            void hasActiveChildProcesses(pid).then((busy) => {
+              if (done) return;
+              if (busy) {
+                opts.onProgress?.('• Waiting on running subprocess…');
+                resetIdleTimer();
+              } else {
+                killChild('idle');
+              }
+            });
+          } else {
+            killChild('idle');
+          }
+        }, opts.timeoutMs);
         idleTimer.unref?.();
       };
-      // Generous absolute safety ceiling (min 30 min) so runaway infinite loops cannot live forever.
-      const hardTimer = setTimeout(killChild, Math.max(opts.timeoutMs * 6, 30 * 60_000));
+      // Generous absolute safety ceiling (90 min) so long Blender/ML pipelines finish cleanly.
+      const hardTimer = setTimeout(() => killChild('hard'), Math.max(opts.timeoutMs * 18, 90 * 60_000));
       hardTimer.unref?.();
       resetIdleTimer();
 
@@ -2784,6 +2805,31 @@ export class Controller {
       return false;
     }
   }
+}
+
+/** Best-effort check for whether `pid` currently has any live child processes (e.g. Blender, Python, pip, FFmpeg). */
+export function hasActiveChildProcesses(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    if (process.platform === 'win32') {
+      execFile(
+        system32('WindowsPowerShell\\v1.0\\powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', `@(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction SilentlyContinue).Count`],
+        { timeout: 5_000, windowsHide: true },
+        (err, stdout) => {
+          if (err) {
+            resolve(false);
+            return;
+          }
+          resolve(Number(stdout.trim()) > 0);
+        },
+      );
+      return;
+    }
+    execFile('pgrep', ['-P', String(pid)], { timeout: 5_000 }, (err, stdout) => {
+      resolve(!err && stdout.trim().length > 0);
+    });
+  });
 }
 
 export function formatStreamProgressEvent(rawLine: string, cwd?: string): string | undefined {

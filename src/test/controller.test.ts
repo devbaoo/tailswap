@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import { after, test } from 'node:test';
 import * as os from 'os';
 import * as path from 'path';
-import { ContinueSessionOptions, Controller, ControllerOptions, formatStreamProgressEvent, resolvePromptMode } from '../controller';
+import { ContinueSessionOptions, Controller, ControllerOptions, formatStreamProgressEvent, hasActiveChildProcesses, resolvePromptMode } from '../controller';
 import { claudeConfigFile, SESSIONS_SCOPE, StoredLogin, TOKEN_VAR } from '../core';
 import { isNewerVersion } from '../updater';
 import { FileKeyProtector } from '../store';
@@ -1071,13 +1071,16 @@ test('runClaudePrompt never leaks raw system/init JSON when CLI times out or omi
     assert.equal(r1.ok, false);
     assert.equal(r1.sessionId, 'sess-init-only');
     assert.equal(r1.result, '');
-    assert.match(r1.error ?? '', /timed out/i);
+    assert.match(r1.error ?? '', /timed out.*session saved/i);
     assert.ok(!r1.result.includes('"subtype":"init"'));
 
     const r2 = await ctrl.runClaudePrompt({ prompt: 'check status', model: 'opus', cwd: dirs.dataDir });
     assert.equal(r2.ok, true);
     assert.equal(r2.sessionId, 'sess-init-only');
     assert.equal(r2.result, 'Rendered 30 frames so far.');
+
+    assert.equal(await hasActiveChildProcesses(0), false);
+    assert.equal(await hasActiveChildProcesses(-1), false);
   } finally {
     ctrl.dispose();
   }
