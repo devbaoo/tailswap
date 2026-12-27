@@ -185,7 +185,7 @@ export type ClaudeEffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ClaudePromptMode = 'auto' | 'build' | 'plan' | 'review' | 'raw';
 
 const PONYTAIL_BUILD_PROMPT =
-  'Ponytail senior-dev mode: solve the entire task with the smallest complete diff. Before editing, read only the touched code and grep callers, tests, fixtures, and exports it affects; check what could break. Reuse existing codebase helpers, stdlib, or installed deps—no unrequested features, abstractions, wrappers, or boilerplate. Fix bug root causes once in shared code. Never cut trust-boundary validation, data-loss error handling, or security. Leave a small test or assert check for non-trivial new logic. Reply concisely in the user language: files changed, verification result, and 1 line noting anything skipped or risky.';
+  'Ponytail senior-dev mode: plan briefly internally and implement directly—never pause in plan mode waiting for approval. Solve the entire task with the smallest complete diff. Before editing, read only the touched code and grep callers, tests, fixtures, and exports it affects; check what could break. Reuse existing codebase helpers, stdlib, or installed deps—no unrequested features, abstractions, wrappers, or boilerplate. Fix bug root causes once in shared code. Never cut trust-boundary validation, data-loss error handling, or security. Leave a small test or assert check for non-trivial new logic. Reply concisely in the user language: files changed, verification result, and 1 line noting anything skipped or risky.';
 
 const PONYTAIL_PLAN_PROMPT =
   'Ponytail planning mode: inspect only relevant files and callers first, then produce the smallest complete plan that solves the core requirement with zero over-engineering or speculative layers. List exact files to touch, root cause or approach, edge cases and risks (data loss, broken callers, security), and verification steps. Reuse existing codebase patterns and stdlib. Skip filler; reply concisely in the user language and end with 1 line on scope deliberately excluded.';
@@ -204,6 +204,18 @@ export function resolvePromptMode(
   const marker = '\nCurrent request:\n';
   const idx = prompt.lastIndexOf(marker);
   const target = idx >= 0 ? prompt.slice(idx + marker.length) : prompt;
+  // Never let a compaction/resumption summary trigger read-only plan/review mode from historical words.
+  if (/#\s*Resuming from a compaction\b|<CONTEXT_SUMMARY>/i.test(target)) {
+    return 'build';
+  }
+  // Execution / implementation intent always wins (e.g. "lên plan rồi implement luôn", "tắt plan mode và implement nha").
+  if (
+    /\b(implement|fix\s+(this|the|bug|it|now)|apply|execute|proceed|continue|resume|exit\s+plan|disable\s+plan|turn\s+off\s+plan)\b|tắt\s+plan|thoát\s+plan|làm\s+luôn|chạy\s+luôn|sửa\s+luôn|code\s+luôn|viết\s+luôn|triển\s+khai|thực\s+hiện|làm\s+tiếp|tiếp\s+tục|sửa\s+code|sửa\s+lỗi/i.test(
+      target,
+    )
+  ) {
+    return 'build';
+  }
   if (/\b(review|audit|code[\s-]?review|adversarial|check\s+(this\s+)?(pr|diff|commit|code))\b|đánh\s+giá\s+(code|pr|diff|commit)|soát\s+lỗi/i.test(target)) {
     return 'review';
   }
@@ -2456,7 +2468,9 @@ export class Controller {
     const model = (opts.model?.trim() || cfg.defaultModel.trim()) || undefined;
     const concise = opts.concise !== false;
     const resolvedMode = resolvePromptMode(prompt, opts.mode, concise);
-    const permissionMode = opts.permissionMode ?? (resolvedMode === 'review' ? 'plan' : 'bypassPermissions');
+    // Only lock Claude CLI into --permission-mode plan when explicitly requested (never on auto-heuristic,
+    // since headless Antigravity users cannot press Shift+Tab to exit Claude CLI's interactive plan mode).
+    const permissionMode = opts.permissionMode ?? (opts.mode === 'review' ? 'plan' : 'bypassPermissions');
     const configuredEffort = cfg.defaultEffort ? (cfg.defaultEffort as ClaudeEffortLevel) : undefined;
     const effort: ClaudeEffortLevel =
       opts.effort ??

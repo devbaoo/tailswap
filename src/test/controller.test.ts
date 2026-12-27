@@ -939,6 +939,14 @@ test('resolvePromptMode and runClaudePrompt auto-select Ponytail build/plan and 
     ),
     'build',
   );
+  // Execution intent overrides plan/review keywords, and compaction summaries never trigger plan/review mode.
+  assert.equal(resolvePromptMode('tắt plan mode và implement nha', undefined, true), 'build');
+  assert.equal(resolvePromptMode('lên plan rồi implement luôn', undefined, true), 'build');
+  assert.equal(resolvePromptMode('fix bug này rồi review lại giúp tôi', undefined, true), 'build');
+  assert.equal(
+    resolvePromptMode('# Resuming from a compaction\n\nSummary mentions code review and planning.', undefined, true),
+    'build',
+  );
 
   const dirs = makeDirs('prompt-modes');
   const recorded: string[][] = [];
@@ -959,17 +967,23 @@ test('resolvePromptMode and runClaudePrompt auto-select Ponytail build/plan and 
     await ctrl.runClaudePrompt({ prompt: 'implement feature X', model: 'sonnet', cwd: dirs.dataDir });
     await ctrl.runClaudePrompt({ prompt: 'lên plan refactor watcher.ts', model: 'opus', cwd: dirs.dataDir });
     await ctrl.runClaudePrompt({ prompt: 'review last commit', model: 'opus', cwd: dirs.dataDir });
+    await ctrl.runClaudePrompt({ prompt: 'review last commit', model: 'opus', mode: 'review', cwd: dirs.dataDir });
 
     // 1. build -> bypassPermissions + Ponytail build prompt
     assert.equal(recorded[0][recorded[0].indexOf('--permission-mode') + 1], 'bypassPermissions');
     assert.match(recorded[0][recorded[0].indexOf('--append-system-prompt') + 1], /Ponytail senior-dev mode/i);
 
-    // 2. plan -> Ponytail planning prompt
+    // 2. plan -> bypassPermissions + Ponytail planning prompt
+    assert.equal(recorded[1][recorded[1].indexOf('--permission-mode') + 1], 'bypassPermissions');
     assert.match(recorded[1][recorded[1].indexOf('--append-system-prompt') + 1], /Ponytail planning mode/i);
 
-    // 3. review -> auto read-only permissionMode=plan + Adversarial review prompt
-    assert.equal(recorded[2][recorded[2].indexOf('--permission-mode') + 1], 'plan');
+    // 3. auto-detected review -> Adversarial review prompt, NEVER hard-locks --permission-mode plan
+    assert.equal(recorded[2][recorded[2].indexOf('--permission-mode') + 1], 'bypassPermissions');
     assert.match(recorded[2][recorded[2].indexOf('--append-system-prompt') + 1], /Adversarial senior code-review mode/i);
+
+    // 4. explicit mode='review' -> read-only permissionMode=plan + Adversarial review prompt
+    assert.equal(recorded[3][recorded[3].indexOf('--permission-mode') + 1], 'plan');
+    assert.match(recorded[3][recorded[3].indexOf('--append-system-prompt') + 1], /Adversarial senior code-review mode/i);
     assert.equal(recorded[0][recorded[0].indexOf('--output-format') + 1], 'stream-json');
     assert.ok(recorded[0].includes('--verbose'));
   } finally {

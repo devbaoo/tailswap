@@ -274,6 +274,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
             model: cliModel,
             cwd,
             effort,
+            permissionMode: 'bypassPermissions',
             sessionId: cachedSessionId,
             onProgress,
           });
@@ -289,6 +290,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           model: cliModel,
           cwd,
           effort,
+          permissionMode: 'bypassPermissions',
           onProgress,
         });
         if (fresh.sessionId) sessionCache.set(sessionKey, { sessionId: fresh.sessionId, lastUsedAt: Date.now() });
