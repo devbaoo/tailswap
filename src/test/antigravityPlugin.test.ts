@@ -724,7 +724,22 @@ test('startOpenAiBridge serves /v1/models and /v1/chat/completions (JSON & SSE) 
     runClaudeCli: async ({ args, cwd, onProgress }) => {
       seenCalls.push({ args: [...args], cwd });
       onProgress?.('• Edit src/app.ts');
-      return { stdout: JSON.stringify({ result: 'Bridge reply OK', session_id: 'bs1', is_error: false }), stderr: '', code: 0 };
+      return {
+        stdout: JSON.stringify({
+          type: 'result',
+          result: 'Bridge reply OK',
+          session_id: 'bs1',
+          is_error: false,
+          usage: {
+            input_tokens: 120,
+            cache_read_input_tokens: 4800,
+            cache_creation_input_tokens: 80,
+            output_tokens: 250,
+          },
+        }),
+        stderr: '',
+        code: 0,
+      };
     },
   });
   await ctrl.init({ daemon: false });
@@ -774,13 +789,34 @@ test('startOpenAiBridge serves /v1/models and /v1/chat/completions (JSON & SSE) 
       ],
     });
     assert.equal(jsonRes.status, 200);
-    const parsed = JSON.parse(jsonRes.text) as { choices: Array<{ message: { content: string } }> };
+    const parsed = JSON.parse(jsonRes.text) as {
+      choices: Array<{ message: { content: string } }>;
+      usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number; prompt_tokens_details: { cached_tokens: number } };
+    };
     assert.equal(parsed.choices[0].message.content, 'Bridge reply OK');
+    assert.equal(parsed.usage.prompt_tokens, 5000);
+    assert.equal(parsed.usage.completion_tokens, 250);
+    assert.equal(parsed.usage.prompt_tokens_details.cached_tokens, 4800);
     assert.equal(seenCalls[0].cwd, dirs.dataDir);
     assert.equal(seenCalls[0].args[seenCalls[0].args.indexOf('--model') + 1], 'opus');
     assert.equal(seenCalls[0].args[seenCalls[0].args.indexOf('--effort') + 1], 'xhigh');
 
-    // 3. Streaming SSE POST /v1/chat/completions
+    // 2b. Follow-up turn in the SAME conversation must reuse --resume bs1 and send only latest user prompt
+    const followUpRes = await reqJson('POST', '/v1/chat/completions', {
+      model: 'claude-opus',
+      stream: false,
+      messages: [
+        { role: 'system', content: `Command Working Directory: ${dirs.dataDir}` },
+        { role: 'user', content: '<USER_REQUEST>\nhello opus\n</USER_REQUEST>' },
+        { role: 'assistant', content: 'Bridge reply OK' },
+        { role: 'user', content: '<USER_REQUEST>\nnow add tests\n</USER_REQUEST>' },
+      ],
+    });
+    assert.equal(followUpRes.status, 200);
+    assert.equal(seenCalls[1].args[seenCalls[1].args.indexOf('--resume') + 1], 'bs1');
+    assert.equal(seenCalls[1].args[seenCalls[1].args.indexOf('-p') + 1], 'now add tests');
+
+    // 3. Streaming SSE POST /v1/chat/completions (includes reasoning_content + usage chunk)
     const sseRes = await reqJson('POST', '/v1/chat/completions', {
       model: 'claude-sonnet',
       stream: true,
@@ -790,6 +826,7 @@ test('startOpenAiBridge serves /v1/models and /v1/chat/completions (JSON & SSE) 
     assert.ok(sseRes.text.includes('reasoning_content'));
     assert.ok(sseRes.text.includes('Edit src/app.ts'));
     assert.ok(sseRes.text.includes('Bridge reply OK'));
+    assert.ok(sseRes.text.includes('"cached_tokens":4800'));
     assert.ok(sseRes.text.includes('data: [DONE]'));
   } finally {
     await bridge.stop();

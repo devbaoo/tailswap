@@ -228,6 +228,13 @@ export interface RunClaudePromptOptions {
   onProgress?: (line: string) => void;
 }
 
+export interface ClaudeUsageStats {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+}
+
 export interface RunClaudePromptResult {
   ok: boolean;
   result: string;
@@ -239,6 +246,7 @@ export interface RunClaudePromptResult {
   switchedAccounts: string[];
   costUsd?: number;
   durationMs?: number;
+  usage?: ClaudeUsageStats;
   error?: string;
 }
 
@@ -2537,6 +2545,7 @@ export class Controller {
           switchedAccounts,
           costUsd: parsed?.costUsd,
           durationMs: parsed?.durationMs,
+          usage: parsed?.usage,
         };
       }
 
@@ -2600,6 +2609,7 @@ export class Controller {
         switchedAccounts,
         costUsd: parsed?.costUsd,
         durationMs: parsed?.durationMs,
+        usage: parsed?.usage,
         error: execRes.timedOut
           ? `Claude CLI timed out after ${timeoutSec}s of inactivity.`
           : redactAll(resultText || `Claude CLI exited with code ${execRes.code ?? 'unknown'}`),
@@ -2832,9 +2842,40 @@ function extractAssistantText(o: Record<string, unknown>): string | undefined {
   return texts.length > 0 ? texts.join('\n') : undefined;
 }
 
+function extractUsageStats(o: Record<string, unknown>): ClaudeUsageStats | undefined {
+  const u = o.usage as Record<string, unknown> | undefined;
+  if (u && typeof u === 'object') {
+    const inputTokens = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+    const outputTokens = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
+    const cacheReadTokens = typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0;
+    const cacheCreationTokens = typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : 0;
+    if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreationTokens > 0) {
+      return { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens };
+    }
+  }
+  const mu = o.modelUsage as Record<string, Record<string, unknown>> | undefined;
+  if (mu && typeof mu === 'object') {
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheCreationTokens = 0;
+    for (const entry of Object.values(mu)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.inputTokens === 'number') inputTokens += entry.inputTokens;
+      if (typeof entry.outputTokens === 'number') outputTokens += entry.outputTokens;
+      if (typeof entry.cacheReadInputTokens === 'number') cacheReadTokens += entry.cacheReadInputTokens;
+      if (typeof entry.cacheCreationInputTokens === 'number') cacheCreationTokens += entry.cacheCreationInputTokens;
+    }
+    if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreationTokens > 0) {
+      return { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens };
+    }
+  }
+  return undefined;
+}
+
 function parseClaudeJsonOutput(
   stdout: string,
-): { result?: string; sessionId?: string; isError?: boolean; costUsd?: number; durationMs?: number } | undefined {
+): { result?: string; sessionId?: string; isError?: boolean; costUsd?: number; durationMs?: number; usage?: ClaudeUsageStats } | undefined {
   const trimmed = stdout.trim();
   if (!trimmed) return undefined;
   const candidates = [trimmed, ...trimmed.split(/\r?\n/).reverse()];
@@ -2858,6 +2899,7 @@ function parseClaudeJsonOutput(
           isError: o.is_error === true,
           costUsd: typeof o.total_cost_usd === 'number' ? o.total_cost_usd : undefined,
           durationMs: typeof o.duration_ms === 'number' ? o.duration_ms : undefined,
+          usage: extractUsageStats(o),
         };
       }
     } catch {

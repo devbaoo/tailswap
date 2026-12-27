@@ -1,11 +1,13 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
-import { ClaudeEffortLevel, Controller } from './controller';
+import { ClaudeEffortLevel, ClaudeUsageStats, Controller, RunClaudePromptResult } from './controller';
 import { redactTokens } from './core';
 
 export const DEFAULT_BRIDGE_PORT = 24189;
 const MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024; // 4 MB
+const SESSION_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const SESSION_CACHE_MAX = 100;
 
 export interface BridgeHandle {
   readonly port: number;
@@ -91,11 +93,14 @@ function stripAntigravityWrappers(text: string): string {
   return text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
 }
 
-/**
- * Builds a clean, quota-efficient prompt from OpenAI messages while stripping Antigravity's
- * massive system-prompt boilerplate (saving 10k-20k wasted input tokens per turn).
- */
-export function buildBridgePrompt(messages: ChatMessage[]): string {
+interface BridgePromptParts {
+  fullPrompt: string;
+  latestPrompt: string;
+  firstUserText: string;
+  turnCount: number;
+}
+
+export function extractBridgePromptParts(messages: ChatMessage[]): BridgePromptParts {
   const convo = messages
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
     .map((m) => ({
@@ -104,20 +109,54 @@ export function buildBridgePrompt(messages: ChatMessage[]): string {
     }))
     .filter((m) => m.text.length > 0);
 
-  if (convo.length === 0) return '';
-  if (convo.length === 1) return convo[0].text;
+  if (convo.length === 0) return { fullPrompt: '', latestPrompt: '', firstUserText: '', turnCount: 0 };
+  const firstUser = convo.find((m) => m.role === 'user')?.text ?? convo[0].text;
+  const last = convo[convo.length - 1];
+  if (convo.length === 1) {
+    return { fullPrompt: last.text, latestPrompt: last.text, firstUserText: firstUser, turnCount: 1 };
+  }
 
-  // Keep up to the last 6 turns of compact context before the latest user prompt
+  // Keep up to the last 6 turns of compact context before the latest user prompt (used when starting fresh or resuming fails)
   const recent = convo.slice(-7);
-  const last = recent[recent.length - 1];
   const history = recent.slice(0, -1);
-  if (history.length === 0) return last.text;
+  if (history.length === 0) {
+    return { fullPrompt: last.text, latestPrompt: last.text, firstUserText: firstUser, turnCount: convo.length };
+  }
 
   const historyLines = history.map((m) => {
     const snippet = m.text.length > 1200 ? m.text.slice(0, 1200) + '…' : m.text;
     return `${m.role === 'user' ? 'User' : 'Assistant'}: ${snippet}`;
   });
-  return `Recent conversation context:\n${historyLines.join('\n')}\n\nCurrent request:\n${last.text}`;
+  return {
+    fullPrompt: `Recent conversation context:\n${historyLines.join('\n')}\n\nCurrent request:\n${last.text}`,
+    latestPrompt: last.text,
+    firstUserText: firstUser,
+    turnCount: convo.length,
+  };
+}
+
+/**
+ * Builds a clean, quota-efficient prompt from OpenAI messages while stripping Antigravity's
+ * massive system-prompt boilerplate (saving 10k-20k wasted input tokens per turn).
+ */
+export function buildBridgePrompt(messages: ChatMessage[]): string {
+  return extractBridgePromptParts(messages).fullPrompt;
+}
+
+function toOpenAiUsage(usage?: ClaudeUsageStats) {
+  const input = usage?.inputTokens ?? 0;
+  const cacheRead = usage?.cacheReadTokens ?? 0;
+  const cacheCreate = usage?.cacheCreationTokens ?? 0;
+  const output = usage?.outputTokens ?? 0;
+  const promptTokens = input + cacheRead + cacheCreate;
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: output,
+    total_tokens: promptTokens + output,
+    prompt_tokens_details: {
+      cached_tokens: cacheRead,
+    },
+  };
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -155,6 +194,21 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
  * lean CLI flags, Ponytail/Review modes, and configurable Thinking effort.
  */
 export async function startOpenAiBridge(controller: Controller, port: number = DEFAULT_BRIDGE_PORT): Promise<BridgeHandle> {
+  // Reuse Claude Code CLI sessions (--resume) across turns of the same conversation so Anthropic's
+  // prompt cache hits 80-95% instead of rebuilding from scratch on every reply.
+  const sessionCache = new Map<string, { sessionId: string; lastUsedAt: number }>();
+
+  const pruneSessions = (now: number) => {
+    for (const [k, v] of sessionCache) {
+      if (now - v.lastUsedAt > SESSION_CACHE_TTL_MS) sessionCache.delete(k);
+    }
+    while (sessionCache.size > SESSION_CACHE_MAX) {
+      const oldestKey = sessionCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      sessionCache.delete(oldestKey);
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     const sendJson = (status: number, body: unknown) => {
       if (res.writableEnded || res.destroyed) return;
@@ -189,8 +243,8 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
       }
 
       const messages = Array.isArray(body.messages) ? (body.messages as ChatMessage[]) : [];
-      const prompt = buildBridgePrompt(messages);
-      if (!prompt) {
+      const parts = extractBridgePromptParts(messages);
+      if (!parts.fullPrompt) {
         sendJson(400, { error: { message: 'messages must contain at least one non-empty user message.', type: 'invalid_request_error' } });
         return;
       }
@@ -201,6 +255,45 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
       const stream = body.stream === true;
       const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
       const created = Math.floor(Date.now() / 1000);
+
+      const headerSid = typeof req.headers['session-id'] === 'string' ? req.headers['session-id'].trim() : '';
+      const sessionKey = crypto
+        .createHash('sha256')
+        .update(`${headerSid || parts.firstUserText}\0${cwd ?? ''}\0${cliModel}`)
+        .digest('hex');
+
+      const now = Date.now();
+      pruneSessions(now);
+      const cached = parts.turnCount > 1 ? sessionCache.get(sessionKey) : undefined;
+      const cachedSessionId = cached && now - cached.lastUsedAt <= SESSION_CACHE_TTL_MS ? cached.sessionId : undefined;
+
+      const executeWithSessionReuse = async (onProgress?: (line: string) => void): Promise<RunClaudePromptResult> => {
+        if (cachedSessionId) {
+          const resumed = await controller.runClaudePrompt({
+            prompt: parts.latestPrompt,
+            model: cliModel,
+            cwd,
+            effort,
+            sessionId: cachedSessionId,
+            onProgress,
+          });
+          if (resumed.ok || !/no conversation found|session.*not found|invalid.*session/i.test(resumed.error ?? '')) {
+            if (resumed.sessionId) sessionCache.set(sessionKey, { sessionId: resumed.sessionId, lastUsedAt: Date.now() });
+            return resumed;
+          }
+          // Stale or missing session on disk -> transparently retry once with compact context
+          sessionCache.delete(sessionKey);
+        }
+        const fresh = await controller.runClaudePrompt({
+          prompt: parts.fullPrompt,
+          model: cliModel,
+          cwd,
+          effort,
+          onProgress,
+        });
+        if (fresh.sessionId) sessionCache.set(sessionKey, { sessionId: fresh.sessionId, lastUsedAt: Date.now() });
+        return fresh;
+      };
 
       if (stream) {
         res.writeHead(200, {
@@ -219,6 +312,18 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           };
           res.write(`data: ${JSON.stringify(chunk)}\n\n`);
         };
+        const writeUsageChunk = (usage?: ClaudeUsageStats) => {
+          if (res.writableEnded || res.destroyed) return;
+          const chunk = {
+            id,
+            object: 'chat.completion.chunk',
+            created,
+            model: displayModel,
+            choices: [],
+            usage: toOpenAiUsage(usage),
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        };
 
         // Emit initial role frame + periodic SSE keepalives so agy-byom/Antigravity never drop idle streams
         writeChunk({ role: 'assistant', content: '' }, null);
@@ -228,14 +333,8 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
         keepAlive.unref?.();
 
         try {
-          const runRes = await controller.runClaudePrompt({
-            prompt,
-            model: cliModel,
-            cwd,
-            effort,
-            onProgress: (line) => {
-              writeChunk({ reasoning_content: `${redactTokens(line)}\n` }, null);
-            },
+          const runRes = await executeWithSessionReuse((line) => {
+            writeChunk({ reasoning_content: `${redactTokens(line)}\n` }, null);
           });
           const text = redactTokens(
             runRes.ok
@@ -244,6 +343,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           );
           writeChunk({ content: text }, null);
           writeChunk({}, 'stop');
+          writeUsageChunk(runRes.usage);
           if (!res.writableEnded && !res.destroyed) {
             res.write('data: [DONE]\n\n');
             res.end();
@@ -263,7 +363,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
       }
 
       try {
-        const runRes = await controller.runClaudePrompt({ prompt, model: cliModel, cwd, effort });
+        const runRes = await executeWithSessionReuse();
         const text = redactTokens(
           runRes.ok
             ? runRes.result || ''
@@ -275,7 +375,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           created,
           model: displayModel,
           choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          usage: toOpenAiUsage(runRes.usage),
         });
       } catch (err) {
         sendJson(502, {
