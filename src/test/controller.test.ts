@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ContinueSessionOptions, Controller, ControllerOptions, formatStreamProgressEvent, hasActiveChildProcesses, resolvePromptMode } from '../controller';
 import { claudeConfigFile, SESSIONS_SCOPE, StoredLogin, TOKEN_VAR } from '../core';
-import { isNewerVersion } from '../updater';
+import { isNewerVersion, isTrustedReleaseAssetUrl } from '../updater';
 import { FileKeyProtector } from '../store';
 import { readClaudeSettingsToken } from '../terminalEnv';
 
@@ -910,6 +910,54 @@ test('checkForUpdates detects newer GitHub releases and supports dismiss/re-chec
     // Explicit manual check re-surfaces the banner
     await ctrl.checkForUpdates({ notifyIfCurrent: true });
     assert.equal(ctrl.getViewPayload().update?.latestVersion, '1.0.4');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('applyUpdate applies verified release asset and triggers restart callback', async () => {
+  assert.equal(
+    isTrustedReleaseAssetUrl('https://github.com/devbaoo/tailswap/releases/download/v1.0.17/claude-auto-switcher-v1.0.17.zip'),
+    true,
+  );
+  assert.equal(isTrustedReleaseAssetUrl('https://objects.githubusercontent.com/github-production-release-asset/123'), true);
+  assert.equal(isTrustedReleaseAssetUrl('http://github.com/devbaoo/tailswap/releases/download/v1.0.17/pkg.zip'), false);
+  assert.equal(isTrustedReleaseAssetUrl('https://evil.example.com/pkg.zip'), false);
+
+  const dirs = makeDirs('apply-update');
+  const applied: Array<{ assetUrl: string; targetVersion: string; installDir: string }> = [];
+  let restartedVersion = '';
+  const ctrl = new Controller({
+    dataDir: dirs.dataDir,
+    claudeConfigDir: dirs.claudeDir,
+    homeDir: dirs.homeDir,
+    keyProtector: new FileKeyProtector(),
+    version: '1.0.16',
+    pluginInstallDir: dirs.dataDir,
+    fetchLatestRelease: async () => ({
+      tagName: 'v1.0.17',
+      htmlUrl: 'https://github.com/devbaoo/tailswap/releases/tag/v1.0.17',
+      assetUrl: 'https://github.com/devbaoo/tailswap/releases/download/v1.0.17/claude-auto-switcher-v1.0.17.zip',
+      assetName: 'claude-auto-switcher-v1.0.17.zip',
+    }),
+    applyUpdate: async (opts) => {
+      applied.push({ assetUrl: opts.assetUrl, targetVersion: opts.targetVersion, installDir: opts.installDir });
+      return { ok: true, fromVersion: opts.currentVersion, toVersion: opts.targetVersion, installedDir: opts.installDir };
+    },
+    onUpdatedRestart: (v) => {
+      restartedVersion = v;
+    },
+  });
+  await ctrl.init({ daemon: false });
+  try {
+    const res = await ctrl.applyUpdate();
+    assert.equal(res.ok, true);
+    assert.equal(res.toVersion, '1.0.17');
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].targetVersion, '1.0.17');
+    assert.equal(restartedVersion, '1.0.17');
+    assert.equal(ctrl.getViewPayload().version, '1.0.17');
+    assert.equal(ctrl.getViewPayload().update, null);
   } finally {
     ctrl.dispose();
   }

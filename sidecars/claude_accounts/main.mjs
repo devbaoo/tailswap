@@ -6,7 +6,22 @@ const { Controller } = require('../../out/controller.js');
 const { createSidecarRoutes, startIpcServer } = require('../../out/sidecar.js');
 const { startOpenAiBridge } = require('../../out/bridge.js');
 
-const controller = new Controller();
+let shuttingDown = false;
+const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  await bridge?.stop().catch(() => undefined);
+  await ipc.stop().catch(() => undefined);
+  controller.dispose();
+  await app.close().catch(() => undefined);
+  process.exit(0);
+};
+
+const controller = new Controller({
+  onUpdatedRestart: () => {
+    setTimeout(() => void shutdown(), 900);
+  },
+});
 await controller.init({ daemon: true });
 const ipc = await startIpcServer(controller);
 const bridgePort = controller.configStore.get().bridgePort;
@@ -39,12 +54,5 @@ for (const apiPath of ['/api/message', '/api/config', '/api/prompt']) {
 
 await app.run();
 
-const shutdown = async () => {
-  await bridge?.stop().catch(() => undefined);
-  await ipc.stop().catch(() => undefined);
-  controller.dispose();
-  await app.close().catch(() => undefined);
-  process.exit(0);
-};
 process.on('SIGINT', () => void shutdown());
 process.on('SIGTERM', () => void shutdown());

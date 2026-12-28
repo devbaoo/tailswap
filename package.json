@@ -2,7 +2,7 @@
   "name": "claude-auto-switcher",
   "displayName": "TailSwap",
   "description": "TailSwap — Ponytail-powered multi-account Claude Code CLI switcher for Antigravity: auto-switch on limits, auto-continue paused sessions, save ~25–60% quota, and run /opus, /sonnet, /haiku, /usage anywhere.",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "license": "MIT",
   "homepage": "https://devbaoo.github.io/tailswap/",
   "repository": {
@@ -27,7 +27,8 @@
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
     "test": "tsc -p . && node --test \"out/test/*.test.js\"",
-    "install-plugin": "node scripts/install-plugin.mjs"
+    "install-plugin": "node scripts/install-plugin.mjs",
+    "package": "tsc -p . && node scripts/package-release.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

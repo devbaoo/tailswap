@@ -207,6 +207,7 @@ export interface PluginConfig {
   defaultModel: string;
   defaultEffort: DefaultEffortSetting;
   checkForUpdates: boolean;
+  autoUpdate: boolean;
   bridgePort: number;
   switchLogins: boolean;
   useInTerminals: boolean;
@@ -224,6 +225,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   defaultModel: '',
   defaultEffort: '',
   checkForUpdates: true,
+  autoUpdate: true,
   bridgePort: 24189,
   switchLogins: true,
   useInTerminals: true,
@@ -261,6 +263,7 @@ export function normalizeConfig(raw: unknown): PluginConfig {
     defaultModel,
     defaultEffort,
     checkForUpdates: typeof o.checkForUpdates === 'boolean' ? o.checkForUpdates : DEFAULT_CONFIG.checkForUpdates,
+    autoUpdate: typeof o.autoUpdate === 'boolean' ? o.autoUpdate : DEFAULT_CONFIG.autoUpdate,
     bridgePort:
       typeof o.bridgePort === 'number' && Number.isInteger(o.bridgePort) && o.bridgePort >= 0 && o.bridgePort <= 65535
         ? o.bridgePort

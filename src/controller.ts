@@ -5,7 +5,16 @@ import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { SwitchBroadcast } from './broadcast';
-import { checkForPluginUpdate, DEFAULT_UPDATE_REPO, ReleaseFetcher, UPDATE_CHECK_INTERVAL_MS, UpdateInfo } from './updater';
+import {
+  ApplyUpdateResult,
+  checkForPluginUpdate,
+  DEFAULT_UPDATE_REPO,
+  downloadAndApplyPluginUpdate,
+  ReleaseFetcher,
+  UPDATE_CHECK_INTERVAL_MS,
+  UpdateApplier,
+  UpdateInfo,
+} from './updater';
 import { BusySessions, readTail, turnState } from './busy';
 import { bundledClaudeDir, findClaude, installedClaudeDir, setClaudeFallbackDir } from './claudePath';
 import {
@@ -301,6 +310,9 @@ export interface ControllerOptions {
   spawnContinue?: (opts: ContinueSessionOptions) => ContinueRunLike;
   runClaudeCli?: ClaudeCliRunner;
   fetchLatestRelease?: ReleaseFetcher;
+  applyUpdate?: UpdateApplier;
+  pluginInstallDir?: string;
+  onUpdatedRestart?: (toVersion: string) => void;
 }
 
 function redactAll(text: string): string {
@@ -411,7 +423,7 @@ export class Controller {
   readonly accountStore: AccountStore;
   readonly log: InMemoryLog;
 
-  private readonly version: string;
+  private version: string;
   private readonly nowFn: () => number;
   private readonly fetchUsageFn: typeof fetchUsage;
   private readonly fetchLoginUsageFn: typeof fetchLoginUsage;
@@ -463,9 +475,14 @@ export class Controller {
   private migratedDetectedToken?: string;
   private updateInfo?: UpdateInfo;
   private dismissedUpdateVersion?: string;
+  private updatingTo?: string;
+  private autoUpdateAttemptedVersion?: string;
   private updateInitTimer?: NodeJS.Timeout;
   private updateTimer?: NodeJS.Timeout;
   private readonly fetchLatestReleaseFn?: ReleaseFetcher;
+  private readonly applyUpdateFn: UpdateApplier;
+  private readonly pluginInstallDir: string;
+  private readonly onUpdatedRestartFn?: (toVersion: string) => void;
 
   constructor(options: ControllerOptions = {}) {
     this.dataDir = options.dataDir ?? defaultDataDir();
@@ -493,6 +510,9 @@ export class Controller {
     this.spawnContinueFn = options.spawnContinue;
     this.runClaudeCliFn = options.runClaudeCli;
     this.fetchLatestReleaseFn = options.fetchLatestRelease;
+    this.applyUpdateFn = options.applyUpdate ?? downloadAndApplyPluginUpdate;
+    this.pluginInstallDir = options.pluginInstallDir ?? path.resolve(__dirname, '..');
+    this.onUpdatedRestartFn = options.onUpdatedRestart;
 
     this.prompts = new PromptQueue(
       () => this.isUiLive(),
@@ -638,6 +658,7 @@ export class Controller {
         this.updateInfo && this.updateInfo.updateAvailable && this.updateInfo.latestVersion !== this.dismissedUpdateVersion
           ? this.updateInfo
           : undefined,
+      updatingTo: this.updatingTo,
     };
     return buildViewPayload(viewState);
   }
@@ -717,10 +738,72 @@ export class Controller {
         this.log.info(`Plugin update available: v${info.latestVersion} (current v${info.currentVersion}).`);
       }
       this.bumpRev();
+      if (
+        this.daemon &&
+        !opts.notifyIfCurrent &&
+        this.configStore.get().autoUpdate &&
+        info.assetUrl &&
+        this.autoUpdateAttemptedVersion !== info.latestVersion &&
+        !this.updatingTo
+      ) {
+        this.autoUpdateAttemptedVersion = info.latestVersion;
+        void this.applyUpdate({ silent: true });
+      }
     } else if (opts.notifyIfCurrent) {
       this.pushToast('info', `TailSwap is up to date (v${info.currentVersion}).`);
     }
     return info;
+  }
+
+  async applyUpdate(opts: { silent?: boolean } = {}): Promise<ApplyUpdateResult> {
+    if (this.updatingTo) {
+      return {
+        ok: false,
+        fromVersion: this.version,
+        toVersion: this.updatingTo,
+        error: `Already updating to v${this.updatingTo}.`,
+      };
+    }
+    const info = this.updateInfo?.updateAvailable ? this.updateInfo : await this.checkForUpdates();
+    if (!info || !info.updateAvailable) {
+      if (!opts.silent) this.pushToast('info', `TailSwap is already up to date (v${this.version}).`);
+      return { ok: true, fromVersion: this.version, toVersion: this.version };
+    }
+    if (!info.assetUrl) {
+      const msg = `Release v${info.latestVersion} has no downloadable zip asset yet. Open Release or run the 1-line updater.`;
+      this.log.warn(msg);
+      if (!opts.silent) this.pushToast('warn', msg);
+      return { ok: false, fromVersion: this.version, toVersion: info.latestVersion, error: msg };
+    }
+
+    this.updatingTo = info.latestVersion;
+    this.bumpRev();
+    this.log.info(`Downloading TailSwap v${info.latestVersion}…`);
+    if (!opts.silent) this.pushToast('info', `Updating TailSwap to v${info.latestVersion}…`);
+
+    try {
+      const res = await this.applyUpdateFn({
+        assetUrl: info.assetUrl,
+        targetVersion: info.latestVersion,
+        currentVersion: this.version,
+        installDir: this.pluginInstallDir,
+      });
+      if (!res.ok) {
+        this.log.warn(`Update to v${info.latestVersion} failed: ${res.error ?? 'unknown error'}`);
+        if (!opts.silent) this.pushToast('err', `Update failed: ${res.error ?? 'unknown error'}`);
+        return res;
+      }
+      this.version = res.toVersion;
+      this.updateInfo = { ...info, currentVersion: res.toVersion, updateAvailable: false };
+      this.dismissedUpdateVersion = undefined;
+      this.log.info(`Updated TailSwap v${res.fromVersion} -> v${res.toVersion}. Reloading sidecar…`);
+      this.pushToast('info', `Updated TailSwap to v${res.toVersion} — reloading…`);
+      this.onUpdatedRestartFn?.(res.toVersion);
+      return res;
+    } finally {
+      this.updatingTo = undefined;
+      this.bumpRev();
+    }
   }
 
   dismissUpdate(): void {
@@ -2162,6 +2245,8 @@ export class Controller {
         return this.continuePausedSession();
       case 'claudeAccounts.checkUpdates':
         return this.checkForUpdates({ notifyIfCurrent: true });
+      case 'claudeAccounts.applyUpdate':
+        return this.applyUpdate({ silent: false });
       case 'claudeAccounts.dismissUpdate':
         this.dismissUpdate();
         return { ok: true };

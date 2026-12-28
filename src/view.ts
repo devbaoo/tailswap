@@ -74,6 +74,8 @@ export interface ViewState {
   continuing?: ContinuingView;
   /** Available plugin update info, if a newer GitHub release exists and is not dismissed. */
   update?: UpdateInfo;
+  /** Target version currently being downloaded/installed, if an update is in progress. */
+  updatingTo?: string;
 }
 
 /** The usage windows still current: a window whose reset time has passed is back at 0%. */
@@ -204,6 +206,7 @@ export const COMMANDS: Record<string, string> = {
   stopContinue: 'claudeAccounts.stopContinue',
   continuePaused: 'claudeAccounts.continuePaused',
   checkUpdates: 'claudeAccounts.checkUpdates',
+  applyUpdate: 'claudeAccounts.applyUpdate',
   dismissUpdate: 'claudeAccounts.dismissUpdate',
   openRelease: 'claudeAccounts.openRelease',
   copyUpdateCommand: 'claudeAccounts.copyUpdateCommand',
@@ -236,6 +239,7 @@ export interface ViewPayload {
   loginPlan: string | null;
   continuing: ContinuingView | null;
   update: UpdateInfo | null;
+  updatingTo: string | null;
   loginLimit: {
     until: number;
     label: string;
@@ -263,6 +267,7 @@ export function buildViewPayload(s: ViewState): ViewPayload {
     loginPlan: s.loginPlan ?? null,
     continuing: s.continuing ?? null,
     update: s.update ?? null,
+    updatingTo: s.updatingTo ?? null,
     loginLimit: s.loginBlock
       ? {
           until: s.loginBlock.until,

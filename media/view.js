@@ -286,26 +286,45 @@
 
   function renderUpdateBanner() {
     const u = state.update;
+    const updatingTo = state.updatingTo;
     if (!u || !u.updateAvailable) return null;
+    const busy = Boolean(updatingTo);
     return el(
       'section',
       { class: 'banner', role: 'status', 'aria-label': 'Plugin update available' },
       el(
         'div',
         { class: 'banner-row' },
-        el('div', { class: 'banner-title' }, el('span', { text: `Update available · v${u.latestVersion}` })),
         el(
-          'button',
-          { type: 'button', class: 'icon-btn', title: 'Dismiss', 'aria-label': 'Dismiss update notice', onClick: () => cmd('dismissUpdate') },
-          icon('close'),
+          'div',
+          { class: 'banner-title' },
+          busy ? icon('loader') : null,
+          el('span', { text: busy ? `Updating to v${updatingTo}…` : `Update available · v${u.latestVersion}` }),
         ),
+        !busy
+          ? el(
+              'button',
+              { type: 'button', class: 'icon-btn', title: 'Dismiss', 'aria-label': 'Dismiss update notice', onClick: () => cmd('dismissUpdate') },
+              icon('close'),
+            )
+          : null,
       ),
-      el('div', { class: 'banner-sub', text: `You are on v${u.currentVersion}. Update to get the latest fixes and improvements.` }),
+      el('div', {
+        class: 'banner-sub',
+        text: busy
+          ? 'Downloading verified release and reloading TailSwap automatically…'
+          : `You are on v${u.currentVersion}. Update in one click without restarting Antigravity.`,
+      }),
       el(
         'div',
         { class: 'banner-actions' },
-        el('button', { type: 'button', class: 'btn xs primary', onClick: () => cmd('openRelease') }, icon('external'), 'View release'),
-        el('button', { type: 'button', class: 'btn xs secondary', onClick: () => cmd('copyUpdateCommand') }, icon('copy'), 'Copy update cmd'),
+        el(
+          'button',
+          { type: 'button', class: 'btn xs primary', disabled: busy, onClick: () => cmd('applyUpdate') },
+          busy ? icon('loader') : icon('refresh'),
+          busy ? 'Updating…' : 'Update now',
+        ),
+        el('button', { type: 'button', class: 'btn xs secondary', onClick: () => cmd('openRelease') }, icon('external'), 'Release notes'),
       ),
     );
   }
