@@ -828,6 +828,32 @@ test('startOpenAiBridge serves /v1/models and /v1/chat/completions (JSON & SSE) 
     assert.ok(sseRes.text.includes('Bridge reply OK'));
     assert.ok(sseRes.text.includes('"cached_tokens":4800'));
     assert.ok(sseRes.text.includes('data: [DONE]'));
+
+    // 4. Multimodal image_url (base64 data URI) is saved to disk, referenced in prompt, and whitelisted via --add-dir
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const imgRes = await reqJson('POST', '/v1/chat/completions', {
+      model: 'claude-opus',
+      stream: false,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '<USER_REQUEST>\ndescribe this screenshot\n</USER_REQUEST>' },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${tinyPngBase64}` } },
+          ],
+        },
+      ],
+    });
+    assert.equal(imgRes.status, 200);
+    const imgCall = seenCalls[seenCalls.length - 1];
+    const imgPrompt = imgCall.args[imgCall.args.indexOf('-p') + 1];
+    assert.match(imgPrompt, /describe this screenshot/);
+    assert.match(imgPrompt, /Attached image\(s\).*\.png/s);
+    const savedPathMatch = /- ([^\r\n]+\.png)/.exec(imgPrompt);
+    assert.ok(savedPathMatch && fs.existsSync(savedPathMatch[1]), 'decoded image file must exist on disk');
+    assert.ok(imgCall.args.includes('--add-dir'), 'must pass --add-dir for image directory');
+    assert.equal(imgCall.args[imgCall.args.indexOf('--add-dir') + 1], path.dirname(savedPathMatch[1]));
   } finally {
     await bridge.stop();
     ctrl.dispose();

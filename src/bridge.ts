@@ -1,13 +1,17 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as os from 'os';
+import * as path from 'path';
+import { fileURLToPath } from 'url';
 import { ClaudeEffortLevel, ClaudeUsageStats, Controller, RunClaudePromptResult } from './controller';
 import { redactTokens } from './core';
 
 export const DEFAULT_BRIDGE_PORT = 24189;
-const MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_BRIDGE_BODY_BYTES = 32 * 1024 * 1024; // 32 MB (supports multiple high-res base64 images)
 const SESSION_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const SESSION_CACHE_MAX = 100;
+const IMAGE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export interface BridgeHandle {
   readonly port: number;
@@ -50,6 +54,74 @@ export function mapReasoningEffort(raw: unknown): ClaudeEffortLevel | undefined 
   return undefined;
 }
 
+function bridgeImageDir(): string {
+  return path.join(os.tmpdir(), 'tailswap-images');
+}
+
+function extForMime(mime: string): string {
+  const m = mime.toLowerCase().trim();
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  if (m.includes('bmp')) return 'bmp';
+  if (m.includes('svg')) return 'svg';
+  return 'png';
+}
+
+function pruneOldImages(dir: string): void {
+  try {
+    const cutoff = Date.now() - IMAGE_CACHE_TTL_MS;
+    for (const entry of fs.readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      try {
+        const stat = fs.statSync(full);
+        if (stat.isFile() && stat.mtimeMs < cutoff) fs.unlinkSync(full);
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveBase64Image(mime: string, base64Data: string, dir: string): string | undefined {
+  const cleaned = base64Data.replace(/\s+/g, '');
+  if (!cleaned) return undefined;
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(cleaned, 'base64');
+  } catch {
+    return undefined;
+  }
+  if (buf.length === 0) return undefined;
+  fs.mkdirSync(dir, { recursive: true });
+  pruneOldImages(dir);
+  const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+  const filePath = path.join(dir, `img-${hash}.${extForMime(mime)}`);
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, buf);
+  }
+  return filePath;
+}
+
+function extractImageRefFromUrl(url: string, dir: string): string | undefined {
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  const dataMatch = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(trimmed);
+  if (dataMatch) {
+    return saveBase64Image(dataMatch[1], dataMatch[2], dir);
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 function extractTextContent(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -63,6 +135,50 @@ function extractTextContent(content: unknown): string {
     return parts.join('\n');
   }
   return '';
+}
+
+function extractImageAttachments(content: unknown, dir: string): string[] {
+  if (!Array.isArray(content)) return [];
+  const images: string[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    const p = part as Record<string, unknown>;
+    // 1. OpenAI Chat Completions: { type: "image_url", image_url: { url } | string }
+    //    or OpenAI Responses API: { type: "input_image", image_url: string }
+    if (p.type === 'image_url' || p.type === 'input_image') {
+      const rawUrl =
+        typeof p.image_url === 'string'
+          ? p.image_url
+          : p.image_url && typeof p.image_url === 'object' && typeof (p.image_url as { url?: unknown }).url === 'string'
+            ? (p.image_url as { url: string }).url
+            : typeof p.url === 'string'
+              ? p.url
+              : '';
+      const saved = extractImageRefFromUrl(rawUrl, dir);
+      if (saved) images.push(saved);
+      continue;
+    }
+    // 2. Anthropic format: { type: "image", source: { type: "base64", media_type, data } }
+    if (p.type === 'image' && p.source && typeof p.source === 'object') {
+      const src = p.source as Record<string, unknown>;
+      if (src.type === 'base64' && typeof src.data === 'string') {
+        const saved = saveBase64Image(typeof src.media_type === 'string' ? src.media_type : 'image/png', src.data, dir);
+        if (saved) images.push(saved);
+      } else if (typeof src.url === 'string') {
+        const saved = extractImageRefFromUrl(src.url, dir);
+        if (saved) images.push(saved);
+      }
+      continue;
+    }
+    // 3. Gemini inlineData format: { inlineData: { mimeType, data } }
+    const inline = (p.inlineData ?? p.inline_data) as Record<string, unknown> | undefined;
+    if (inline && typeof inline === 'object' && typeof inline.data === 'string') {
+      const mime = typeof inline.mimeType === 'string' ? inline.mimeType : typeof inline.mime_type === 'string' ? inline.mime_type : 'image/png';
+      const saved = saveBase64Image(mime, inline.data, dir);
+      if (saved) images.push(saved);
+    }
+  }
+  return images;
 }
 
 /** Extracts an existing workspace path from Antigravity's injected metadata, if present. */
@@ -98,29 +214,47 @@ interface BridgePromptParts {
   latestPrompt: string;
   firstUserText: string;
   turnCount: number;
+  imageDirs: string[];
 }
 
-export function extractBridgePromptParts(messages: ChatMessage[]): BridgePromptParts {
+export function extractBridgePromptParts(messages: ChatMessage[], imageDir: string = bridgeImageDir()): BridgePromptParts {
+  const usedImageDirs = new Set<string>();
   const convo = messages
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-    .map((m) => ({
-      role: m.role as 'user' | 'assistant',
-      text: m.role === 'user' ? stripAntigravityWrappers(extractTextContent(m.content)) : extractTextContent(m.content).trim(),
-    }))
+    .map((m) => {
+      const rawText = extractTextContent(m.content);
+      const cleanText = m.role === 'user' ? stripAntigravityWrappers(rawText) : rawText.trim();
+      const images = m.role === 'user' ? extractImageAttachments(m.content, imageDir) : [];
+      if (images.length > 0) {
+        for (const img of images) {
+          if (!/^https?:\/\//i.test(img)) usedImageDirs.add(path.dirname(img));
+        }
+      }
+      const imageBlock =
+        images.length > 0
+          ? `Attached image(s) — use the Read tool to view these image file(s) before answering:\n${images.map((p) => `- ${p}`).join('\n')}`
+          : '';
+      const combined = [cleanText, imageBlock].filter(Boolean).join('\n\n');
+      return {
+        role: m.role as 'user' | 'assistant',
+        text: combined,
+      };
+    })
     .filter((m) => m.text.length > 0);
 
-  if (convo.length === 0) return { fullPrompt: '', latestPrompt: '', firstUserText: '', turnCount: 0 };
+  const imageDirs = [...usedImageDirs];
+  if (convo.length === 0) return { fullPrompt: '', latestPrompt: '', firstUserText: '', turnCount: 0, imageDirs };
   const firstUser = convo.find((m) => m.role === 'user')?.text ?? convo[0].text;
   const last = convo[convo.length - 1];
   if (convo.length === 1) {
-    return { fullPrompt: last.text, latestPrompt: last.text, firstUserText: firstUser, turnCount: 1 };
+    return { fullPrompt: last.text, latestPrompt: last.text, firstUserText: firstUser, turnCount: 1, imageDirs };
   }
 
   // Keep up to the last 6 turns of compact context before the latest user prompt (used when starting fresh or resuming fails)
   const recent = convo.slice(-7);
   const history = recent.slice(0, -1);
   if (history.length === 0) {
-    return { fullPrompt: last.text, latestPrompt: last.text, firstUserText: firstUser, turnCount: convo.length };
+    return { fullPrompt: last.text, latestPrompt: last.text, firstUserText: firstUser, turnCount: convo.length, imageDirs };
   }
 
   const historyLines = history.map((m) => {
@@ -132,6 +266,7 @@ export function extractBridgePromptParts(messages: ChatMessage[]): BridgePromptP
     latestPrompt: last.text,
     firstUserText: firstUser,
     turnCount: convo.length,
+    imageDirs,
   };
 }
 
@@ -273,6 +408,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
             prompt: parts.latestPrompt,
             model: cliModel,
             cwd,
+            addDirs: parts.imageDirs,
             effort,
             permissionMode: 'bypassPermissions',
             sessionId: cachedSessionId,
@@ -289,6 +425,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           prompt: parts.fullPrompt,
           model: cliModel,
           cwd,
+          addDirs: parts.imageDirs,
           effort,
           permissionMode: 'bypassPermissions',
           onProgress,

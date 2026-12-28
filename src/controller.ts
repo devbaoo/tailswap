@@ -229,6 +229,7 @@ export interface RunClaudePromptOptions {
   prompt: string;
   model?: string;
   cwd?: string;
+  addDirs?: string[];
   sessionId?: string;
   permissionMode?: 'bypassPermissions' | 'acceptEdits' | 'plan' | 'dontAsk' | 'default' | 'auto';
   effort?: ClaudeEffortLevel;
@@ -2512,6 +2513,11 @@ export class Controller {
         '--disable-slash-commands',
       ];
       if (model) args.push('--model', model);
+      if (opts.addDirs?.length) {
+        for (const dir of opts.addDirs) {
+          if (dir.trim()) args.push('--add-dir', dir.trim());
+        }
+      }
       if (!useMcp) args.push('--strict-mcp-config');
       if (maxBudgetUsd !== undefined) args.push('--max-budget-usd', String(maxBudgetUsd));
       if (resolvedMode !== 'raw') {
