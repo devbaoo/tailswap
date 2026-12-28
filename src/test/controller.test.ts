@@ -1149,3 +1149,58 @@ test('runClaudePrompt never leaks raw system/init JSON when CLI times out or omi
 });
 
 
+
+test('runClaudePrompt returns clear usage-limit reason when all accounts are limited or CLI exits with rate_limit_event', async () => {
+  const dirs = makeDirs('clear-limit-err');
+  const now = Date.UTC(2026, 11, 28, 17, 50, 0);
+  const resetA = now + 3 * 60 * 60_000;
+  const resetB = now + 7 * 60 * 60_000;
+  let spawnCount = 0;
+
+  const ctrl = new Controller({
+    dataDir: dirs.dataDir,
+    claudeConfigDir: dirs.claudeDir,
+    homeDir: dirs.homeDir,
+    keyProtector: new FileKeyProtector(),
+    now: () => now,
+    runClaudeCli: async () => {
+      spawnCount++;
+      // Simulate Claude CLI emitting rate_limit_event and exiting code 1 with no result text
+      return {
+        stdout: [
+          JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-lim' }),
+          JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(resetA / 1000) } }),
+        ].join('\n'),
+        stderr: '',
+        code: 1,
+      };
+    },
+  });
+  await ctrl.init({ daemon: false });
+  try {
+    const a1 = await ctrl.addAccountWithToken(TOKEN_A, 'Alpha', { interactive: false });
+    const a2 = await ctrl.addAccountWithToken(TOKEN_B, 'Beta', { interactive: false });
+    await ctrl.accountStore.update(a2.id, (a) => {
+      a.limitedUntil = resetB;
+      a.limitType = 'seven_day';
+    });
+
+    // 1. Mid-stream rate_limit_event + exit code 1 -> clear reason, never raw "Claude CLI exited with code 1"
+    const res1 = await ctrl.runClaudePrompt({ prompt: 'do work', model: 'opus', cwd: dirs.dataDir });
+    assert.equal(res1.ok, false);
+    assert.equal(spawnCount, 1);
+    assert.match(res1.error ?? '', /All Claude accounts are currently out of usage \(2\/2 limited\)/);
+    assert.match(res1.error ?? '', /Earliest reset: "Alpha"/);
+    assert.doesNotMatch(res1.error ?? '', /exited with code 1/i);
+
+    // 2. Subsequent call when all accounts are already limited -> fails fast (no CLI spawn) with clear reason
+    const res2 = await ctrl.runClaudePrompt({ prompt: 'try again', model: 'opus', cwd: dirs.dataDir });
+    assert.equal(res2.ok, false);
+    assert.equal(spawnCount, 1);
+    assert.equal(res2.attempts, 0);
+    assert.match(res2.error ?? '', /All Claude accounts are currently out of usage \(2\/2 limited\)/);
+    assert.ok(a1.id);
+  } finally {
+    ctrl.dispose();
+  }
+});

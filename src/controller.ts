@@ -2580,6 +2580,58 @@ export class Controller {
     let currentPrompt = prompt;
     const switchedAccounts: string[] = [];
 
+    const formatLimitFailure = (failedLabel: string, nowMs: number, fallbackUntil?: number, fallbackType?: string): string => {
+      const enabled = this.accountStore.list().filter((a) => a.enabled);
+      const limited = enabled.filter((a) => isLimited(a, nowMs) && a.limitedUntil !== undefined);
+      if (enabled.length > 0 && limited.length === enabled.length) {
+        const soonest = [...limited].sort((a, b) => (a.limitedUntil ?? Infinity) - (b.limitedUntil ?? Infinity))[0];
+        const resetStr = soonest?.limitedUntil ? formatTime(soonest.limitedUntil, nowMs) : 'soon';
+        const kind = limitLabel(soonest?.limitType);
+        return `All Claude accounts are currently out of usage (${limited.length}/${enabled.length} limited). Earliest reset: "${soonest.label}" (${kind}) at ${resetStr}. Wait until reset, add another account, or switch to another model.`;
+      }
+      const resetStr = fallbackUntil ? formatTime(fallbackUntil, nowMs) : undefined;
+      const kind = limitLabel(fallbackType);
+      return `Account "${failedLabel}" hit its ${kind}${resetStr ? ` (resets at ${resetStr})` : ''}. No backup Claude account is available right now.`;
+    };
+
+    // Pre-flight: if the active account is already known to be limited, switch immediately or fail fast with a clear reason.
+    const preNow = this.nowFn();
+    const preCur = this.currentAccount();
+    if (preCur && isLimited(preCur, preNow)) {
+      if (cfg.autoSwitch) {
+        const preNext = pickNext(this.accountStore.list(), preCur.id, preNow);
+        if (preNext) {
+          await this.switchTo(preNext.id, { reason: 'limit', force: true, skipAutoContinue: true });
+          switchedAccounts.push(`${preCur.label} -> ${preNext.label}`);
+          opts.onProgress?.(`↻ Switched account: ${preCur.label} -> ${preNext.label} (active account was at limit)…`);
+        } else {
+          return {
+            ok: false,
+            result: '',
+            sessionId,
+            accountId: preCur.id,
+            accountLabel: preCur.label,
+            model,
+            attempts: 0,
+            switchedAccounts,
+            error: formatLimitFailure(preCur.label, preNow, preCur.limitedUntil, preCur.limitType),
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          result: '',
+          sessionId,
+          accountId: preCur.id,
+          accountLabel: preCur.label,
+          model,
+          attempts: 0,
+          switchedAccounts,
+          error: formatLimitFailure(preCur.label, preNow, preCur.limitedUntil, preCur.limitType),
+        };
+      }
+    }
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const cur = this.currentAccount();
       const accountLabel = cur?.label ?? (this.usingMode() === 'login' ? 'Claude Code /login' : 'External token');
@@ -2656,15 +2708,41 @@ export class Controller {
       }
 
       const combinedErr = `${parsed?.result ?? ''}\n${execRes.stderr}`.trim();
-      const isRateLimit = /hit your.*limit|usage limit|rate_limit|resets\s+\d|out of extra usage/i.test(combinedErr);
-      const isAuthErr = !isRateLimit && /authentication_failed|invalid.*token|oauth.*expired|unauthorized|\b401\b/i.test(combinedErr);
-
+      const rawLimitInStdout = /"rate_limit_event"[\s\S]*"rejected"|"overageStatus"\s*:\s*"rejected"/i.test(execRes.stdout);
       const now = this.nowFn();
+      const refreshedCur = cur ? this.accountStore.get(cur.id) : undefined;
+      const watcherMarkedLimited = Boolean(refreshedCur && isLimited(refreshedCur, now));
+      const watcherMarkedAuthErr = Boolean(refreshedCur?.authFailedAt && (!cur?.authFailedAt || refreshedCur.authFailedAt > cur.authFailedAt));
+
+      const isRateLimit =
+        /hit your.*limit|usage limit|rate_limit|resets\s+\d|out of extra usage/i.test(combinedErr) ||
+        rawLimitInStdout ||
+        watcherMarkedLimited;
+      const isAuthErr =
+        !isRateLimit &&
+        (/authentication_failed|invalid.*token|oauth.*expired|unauthorized|\b401\b/i.test(combinedErr) || watcherMarkedAuthErr);
+
       const latestCfg = this.configStore.get();
+      let detectedLimitUntil = refreshedCur?.limitedUntil;
+      let detectedLimitType = refreshedCur?.limitType;
       if (isRateLimit) {
-        const until = parseResetTime(combinedErr, now) ?? now + latestCfg.fallbackCooldownMinutes * 60_000;
-        const limitType = /week|7.?day/i.test(combinedErr) ? 'seven_day' : 'five_hour';
-        if (cur) {
+        const resetsAtMatch = /"resetsAt"\s*:\s*(\d{10,13})/.exec(execRes.stdout);
+        const rawResetMs = resetsAtMatch
+          ? Number(resetsAtMatch[1]) < 1e12
+            ? Number(resetsAtMatch[1]) * 1000
+            : Number(resetsAtMatch[1])
+          : undefined;
+        const until =
+          parseResetTime(combinedErr, now) ??
+          rawResetMs ??
+          refreshedCur?.limitedUntil ??
+          now + latestCfg.fallbackCooldownMinutes * 60_000;
+        const limitType = /week|7.?day|seven_day/i.test(combinedErr + execRes.stdout)
+          ? 'seven_day'
+          : (refreshedCur?.limitType ?? 'five_hour');
+        detectedLimitUntil = until;
+        detectedLimitType = limitType;
+        if (cur && !watcherMarkedLimited) {
           await this.accountStore.update(cur.id, (a) => {
             a.limitedUntil = until;
             a.limitType = limitType;
@@ -2676,7 +2754,7 @@ export class Controller {
           });
         }
         this.log.warn(`"${accountLabel}" hit usage limit during claude_accounts_run.`);
-      } else if (isAuthErr && cur) {
+      } else if (isAuthErr && cur && !watcherMarkedAuthErr) {
         const errText = redactAll(combinedErr).slice(0, 200);
         await this.accountStore.update(cur.id, (a) => {
           a.authFailedAt = now;
@@ -2704,6 +2782,20 @@ export class Controller {
         }
       }
 
+      const clearError = execRes.timedOut
+        ? (execRes.timedOutReason === 'hard'
+            ? 'Claude CLI reached the 90-minute safety ceiling'
+            : `Claude CLI timed out after ${timeoutSec}s of inactivity`) +
+          (sessionId ? ' (session saved — reply "continue" to resume seamlessly).' : '.')
+        : isRateLimit
+          ? formatLimitFailure(accountLabel, now, detectedLimitUntil, detectedLimitType)
+          : isAuthErr
+            ? `Account "${accountLabel}" token was rejected (authentication failed). Re-sign in or switch accounts.`
+            : redactAll(
+                resultText ||
+                  `Claude CLI exited with code ${execRes.code ?? 'unknown'} on "${accountLabel}" (no error details returned — run /usage or check TailSwap Logs).`,
+              );
+
       return {
         ok: false,
         result: resultText,
@@ -2716,12 +2808,7 @@ export class Controller {
         costUsd: parsed?.costUsd,
         durationMs: parsed?.durationMs,
         usage: parsed?.usage,
-        error: execRes.timedOut
-          ? (execRes.timedOutReason === 'hard'
-              ? 'Claude CLI reached the 90-minute safety ceiling'
-              : `Claude CLI timed out after ${timeoutSec}s of inactivity`) +
-            (sessionId ? ' (session saved — reply "continue" to resume seamlessly).' : '.')
-          : redactAll(resultText || `Claude CLI exited with code ${execRes.code ?? 'unknown'}`),
+        error: clearError,
       };
     }
 
@@ -2778,6 +2865,7 @@ export class Controller {
       let lastResultLine = '';
       let lastAssistantLine = '';
       let lastSessionLine = '';
+      let lastErrorOrLimitLine = '';
       let stderr = '';
       let done = false;
       let idleTimer: NodeJS.Timeout | undefined;
@@ -2787,7 +2875,7 @@ export class Controller {
         if (idleTimer) clearTimeout(idleTimer);
         clearTimeout(hardTimer);
         if (lineBuf.trim()) inspectLine(lineBuf);
-        const parts = [lastSessionLine, lastAssistantLine, lastResultLine].filter(Boolean);
+        const parts = [lastSessionLine, lastAssistantLine, lastErrorOrLimitLine, lastResultLine].filter(Boolean);
         const finalStdout = parts.length > 0 ? parts.join('\n') : stdoutTail;
         resolve({ stdout: finalStdout, stderr, code, timedOut, timedOutReason });
       };
@@ -2835,6 +2923,13 @@ export class Controller {
         if (!s.startsWith('{') || !s.endsWith('}')) return;
         if (s.includes('"type":"result"') || s.includes('"type": "result"') || s.includes('"result":')) {
           lastResultLine = s;
+        } else if (
+          s.includes('"type":"rate_limit_event"') ||
+          s.includes('"type": "rate_limit_event"') ||
+          s.includes('"type":"error"') ||
+          s.includes('"type": "error"')
+        ) {
+          lastErrorOrLimitLine = s;
         } else if (s.includes('"type":"assistant"') || s.includes('"type": "assistant"')) {
           if (s.includes('"type":"text"') || s.includes('"type": "text"')) lastAssistantLine = s;
         } else if (!lastSessionLine && s.includes('"session_id"')) {
