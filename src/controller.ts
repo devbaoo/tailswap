@@ -2716,7 +2716,7 @@ export class Controller {
       this.log.info(
         `Running Claude CLI (${model ?? 'default'}, effort=${effort}, mode=${resolvedMode}${useMcp ? '' : ', lean-mcp'}) on "${accountLabel}" (attempt ${attempt}/${maxAttempts}) in ${cwd}.`,
       );
-      opts.onProgress?.(`Running ${model ?? 'claude'} (${effort}, ${resolvedMode}) on ${accountLabel}…`);
+      opts.onProgress?.(`**TailSwap** · \`${model ?? 'claude'}\` (${effort}, ${resolvedMode}) · \`${accountLabel}\``);
       const execRes = this.runClaudeCliFn
         ? await this.runClaudeCliFn({ claudePath, args, cwd, env, timeoutMs, onProgress: opts.onProgress, signal: opts.signal })
         : await this.defaultRunClaudeCli({ claudePath, args, cwd, env, timeoutMs, onProgress: opts.onProgress, signal: opts.signal });
@@ -3131,23 +3131,49 @@ export function formatStreamProgressEvent(rawLine: string, cwd?: string): string
     return parts.length > 3 ? parts.slice(-3).join('/') : clean;
   };
 
+  const cleanBashCmd = (raw: string): string => {
+    const compact = raw.replace(/\s+/g, ' ').trim();
+    // Strip noisy leading "cd ... &&" or "cd ...;" boilerplate so the real command is immediately readable.
+    const stripped = compact.replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*(?:&&|;)\s*/i, '');
+    const target = stripped || compact;
+    return target.length > 64 ? target.slice(0, 64) + '…' : target;
+  };
+
   for (const block of msg.content) {
     if (!block || typeof block !== 'object') continue;
     const b = block as { type?: unknown; name?: unknown; input?: Record<string, unknown> };
     if (b.type !== 'tool_use' || typeof b.name !== 'string') continue;
     const inp = b.input ?? {};
     const filePath = typeof inp.file_path === 'string' ? inp.file_path : typeof inp.path === 'string' ? inp.path : undefined;
-    if (b.name === 'Bash' && typeof inp.command === 'string') {
-      const cmd = inp.command.replace(/\s+/g, ' ').trim();
-      return `• Bash: ${cmd.length > 72 ? cmd.slice(0, 72) + '…' : cmd}`;
+    if (b.name === 'TodoWrite' && Array.isArray(inp.todos) && inp.todos.length > 0) {
+      const items = inp.todos
+        .slice(0, 8)
+        .map((t) => {
+          const item = t as { content?: unknown; status?: unknown };
+          const text = typeof item.content === 'string' ? item.content.trim() : '';
+          if (!text) return '';
+          const mark = item.status === 'completed' ? '✅' : item.status === 'in_progress' ? '🔄' : '⬜';
+          return `  - ${mark} ${text.length > 80 ? text.slice(0, 80) + '…' : text}`;
+        })
+        .filter(Boolean);
+      if (items.length > 0) return `**Tasks**\n${items.join('\n')}`;
+    }
+    if ((b.name === 'Bash' || b.name === 'PowerShell') && typeof inp.command === 'string') {
+      const desc = typeof inp.description === 'string' && inp.description.trim() ? inp.description.trim() : '';
+      if (desc) return `**Run** ${desc.length > 72 ? desc.slice(0, 72) + '…' : desc}`;
+      return `**Run** \`${cleanBashCmd(inp.command)}\``;
     }
     if ((b.name === 'Read' || b.name === 'Edit' || b.name === 'Write' || b.name === 'MultiEdit') && filePath) {
-      return `• ${b.name} ${shortenPath(filePath)}`;
+      return `**${b.name}** \`${shortenPath(filePath)}\``;
     }
     if ((b.name === 'Grep' || b.name === 'Glob') && typeof inp.pattern === 'string') {
-      return `• ${b.name}: ${inp.pattern.slice(0, 50)}`;
+      return `**Search** \`${inp.pattern.slice(0, 50)}\``;
     }
-    return `• ${b.name}`;
+    if ((b.name === 'Agent' || b.name === 'Task') && typeof inp.description === 'string' && inp.description.trim()) {
+      const desc = inp.description.trim();
+      return `**Subagent** ${desc.length > 72 ? desc.slice(0, 72) + '…' : desc}`;
+    }
+    return `**${b.name}**`;
   }
   return undefined;
 }

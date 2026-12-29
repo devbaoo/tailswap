@@ -1088,17 +1088,45 @@ test('formatStreamProgressEvent produces crisp relative progress lines for tool 
       }),
       cwd,
     ),
-    '• Edit apps/server/src/inbox/tasks.ts',
+    '**Edit** `apps/server/src/inbox/tasks.ts`',
   );
   assert.equal(
     formatStreamProgressEvent(
       JSON.stringify({
         type: 'assistant',
-        message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'pnpm verify' } }] },
+        message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'cd "/c/Users/Admin/Desktop/app" && pnpm verify' } }] },
       }),
       cwd,
     ),
-    '• Bash: pnpm verify',
+    '**Run** `pnpm verify`',
+  );
+  assert.equal(
+    formatStreamProgressEvent(
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'pytest -q', description: 'Run unit tests' } }] },
+      }),
+      cwd,
+    ),
+    '**Run** Run unit tests',
+  );
+  assert.match(
+    formatStreamProgressEvent(
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              name: 'TodoWrite',
+              input: { todos: [{ content: 'Fix bridge', status: 'completed' }, { content: 'Run tests', status: 'in_progress' }] },
+            },
+          ],
+        },
+      }),
+      cwd,
+    ) ?? '',
+    /\*\*Tasks\*\*[\s\S]*✅ Fix bridge[\s\S]*🔄 Run tests/,
   );
   assert.equal(formatStreamProgressEvent('{"type":"system","subtype":"init"}', cwd), undefined);
 });

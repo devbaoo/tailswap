@@ -492,15 +492,41 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
 
         // Emit initial role frame + periodic SSE keepalives so agy-byom/Antigravity never drop idle streams
         writeChunk({ role: 'assistant', content: '' }, null);
+        const startedAt = Date.now();
+        let lastProgressAt = startedAt;
+        const fmtElapsed = (ms: number): string => {
+          const totalSec = Math.max(0, Math.floor(ms / 1000));
+          const m = Math.floor(totalSec / 60);
+          const s = totalSec % 60;
+          return `${m}:${String(s).padStart(2, '0')}`;
+        };
+        const emitProgressLine = (rawLine: string) => {
+          const clean = redactTokens(rawLine).trim();
+          if (!clean) return;
+          lastProgressAt = Date.now();
+          if (clean.startsWith('**TailSwap**')) {
+            writeChunk({ reasoning_content: `${clean}\n\n` }, null);
+            return;
+          }
+          const body = clean.replace(/^[•\-*]\s+/, '');
+          const elapsed = fmtElapsed(lastProgressAt - startedAt);
+          if (body.includes('\n')) {
+            writeChunk({ reasoning_content: `- \`${elapsed}\` ${body}\n` }, null);
+          } else {
+            writeChunk({ reasoning_content: `- \`${elapsed}\` ${body}\n` }, null);
+          }
+        };
         const keepAlive = setInterval(() => {
-          if (!res.writableEnded && !res.destroyed) res.write(': keepalive\n\n');
+          if (res.writableEnded || res.destroyed) return;
+          res.write(': keepalive\n\n');
+          if (Date.now() - lastProgressAt >= 45_000) {
+            emitProgressLine('*Still running current step…*');
+          }
         }, 10_000);
         keepAlive.unref?.();
 
         try {
-          const runRes = await executeWithSessionReuse((line) => {
-            writeChunk({ reasoning_content: `${redactTokens(line)}\n` }, null);
-          });
+          const runRes = await executeWithSessionReuse(emitProgressLine);
           const text = redactTokens(
             runRes.ok
               ? runRes.result || '(empty response)'
