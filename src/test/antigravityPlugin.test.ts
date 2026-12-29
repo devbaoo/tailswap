@@ -854,6 +854,23 @@ test('startOpenAiBridge serves /v1/models and /v1/chat/completions (JSON & SSE) 
     assert.ok(savedPathMatch && fs.existsSync(savedPathMatch[1]), 'decoded image file must exist on disk');
     assert.ok(imgCall.args.includes('--add-dir'), 'must pass --add-dir for image directory');
     assert.equal(imgCall.args[imgCall.args.indexOf('--add-dir') + 1], path.dirname(savedPathMatch[1]));
+
+    // 5. When all Claude accounts are limited, bridge returns HTTP 429 (both stream and non-stream) so agy-byom can fall through
+    const curAcc = ctrl.accountStore.list()[0];
+    await ctrl.accountStore.update(curAcc.id, (a) => {
+      a.limitedUntil = Date.now() + 60 * 60_000;
+      a.limitType = 'five_hour';
+    });
+    const limitedSse = await reqJson('POST', '/v1/chat/completions', {
+      model: 'claude-sonnet',
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    assert.equal(limitedSse.status, 429);
+    const limitedBody = JSON.parse(limitedSse.text) as { error: { type: string; code: string; message: string } };
+    assert.equal(limitedBody.error.type, 'rate_limit_error');
+    assert.equal(limitedBody.error.code, 'rate_limit_exceeded');
+    assert.match(limitedBody.error.message, /out of usage/i);
   } finally {
     await bridge.stop();
     ctrl.dispose();

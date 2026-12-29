@@ -270,6 +270,7 @@ export interface RunClaudePromptResult {
   durationMs?: number;
   usage?: ClaudeUsageStats;
   error?: string;
+  errorCode?: 'rate_limit' | 'auth' | 'timeout';
 }
 
 export interface ClaudeCliExecResult {
@@ -2541,6 +2542,36 @@ export class Controller {
 
   // ------------------------------------------------------------------ run Claude Code CLI with auto-switch & auto-continue
 
+  formatLimitFailure(failedLabel: string, nowMs: number, fallbackUntil?: number, fallbackType?: string): string {
+    const enabled = this.accountStore.list().filter((a) => a.enabled);
+    const limited = enabled.filter((a) => isLimited(a, nowMs) && a.limitedUntil !== undefined);
+    if (enabled.length > 0 && limited.length === enabled.length) {
+      const soonest = [...limited].sort((a, b) => (a.limitedUntil ?? Infinity) - (b.limitedUntil ?? Infinity))[0];
+      const resetStr = soonest?.limitedUntil ? formatTime(soonest.limitedUntil, nowMs) : 'soon';
+      const kind = limitLabel(soonest?.limitType);
+      return `All Claude accounts are currently out of usage (${limited.length}/${enabled.length} limited). Earliest reset: "${soonest.label}" (${kind}) at ${resetStr}. Wait until reset, add another account, or switch to another model.`;
+    }
+    const resetStr = fallbackUntil ? formatTime(fallbackUntil, nowMs) : undefined;
+    const kind = limitLabel(fallbackType);
+    return `Account "${failedLabel}" hit its ${kind}${resetStr ? ` (resets at ${resetStr})` : ''}. No backup Claude account is available right now.`;
+  }
+
+  /**
+   * Returns a human-readable rate-limit message if the active account is already limited
+   * and no backup account can be auto-switched to. Used by the OpenAI bridge to return HTTP 429
+   * immediately so upstream gateways (e.g. agy-byom) can fall through to another provider.
+   */
+  getPreflightLimitError(): string | undefined {
+    const nowMs = this.nowFn();
+    const cur = this.currentAccount();
+    if (!cur || !isLimited(cur, nowMs)) return undefined;
+    const cfg = this.configStore.get();
+    if (cfg.autoSwitch && pickNext(this.accountStore.list(), cur.id, nowMs)) {
+      return undefined;
+    }
+    return this.formatLimitFailure(cur.label, nowMs, cur.limitedUntil, cur.limitType);
+  }
+
   async runClaudePrompt(opts: RunClaudePromptOptions): Promise<RunClaudePromptResult> {
     const prompt = opts.prompt?.trim();
     if (!prompt) throw new Error('prompt is required.');
@@ -2580,20 +2611,6 @@ export class Controller {
     let currentPrompt = prompt;
     const switchedAccounts: string[] = [];
 
-    const formatLimitFailure = (failedLabel: string, nowMs: number, fallbackUntil?: number, fallbackType?: string): string => {
-      const enabled = this.accountStore.list().filter((a) => a.enabled);
-      const limited = enabled.filter((a) => isLimited(a, nowMs) && a.limitedUntil !== undefined);
-      if (enabled.length > 0 && limited.length === enabled.length) {
-        const soonest = [...limited].sort((a, b) => (a.limitedUntil ?? Infinity) - (b.limitedUntil ?? Infinity))[0];
-        const resetStr = soonest?.limitedUntil ? formatTime(soonest.limitedUntil, nowMs) : 'soon';
-        const kind = limitLabel(soonest?.limitType);
-        return `All Claude accounts are currently out of usage (${limited.length}/${enabled.length} limited). Earliest reset: "${soonest.label}" (${kind}) at ${resetStr}. Wait until reset, add another account, or switch to another model.`;
-      }
-      const resetStr = fallbackUntil ? formatTime(fallbackUntil, nowMs) : undefined;
-      const kind = limitLabel(fallbackType);
-      return `Account "${failedLabel}" hit its ${kind}${resetStr ? ` (resets at ${resetStr})` : ''}. No backup Claude account is available right now.`;
-    };
-
     // Pre-flight: if the active account is already known to be limited, switch immediately or fail fast with a clear reason.
     const preNow = this.nowFn();
     const preCur = this.currentAccount();
@@ -2614,7 +2631,8 @@ export class Controller {
             model,
             attempts: 0,
             switchedAccounts,
-            error: formatLimitFailure(preCur.label, preNow, preCur.limitedUntil, preCur.limitType),
+            error: this.formatLimitFailure(preCur.label, preNow, preCur.limitedUntil, preCur.limitType),
+            errorCode: 'rate_limit',
           };
         }
       } else {
@@ -2627,7 +2645,8 @@ export class Controller {
           model,
           attempts: 0,
           switchedAccounts,
-          error: formatLimitFailure(preCur.label, preNow, preCur.limitedUntil, preCur.limitType),
+          error: this.formatLimitFailure(preCur.label, preNow, preCur.limitedUntil, preCur.limitType),
+          errorCode: 'rate_limit',
         };
       }
     }
@@ -2788,7 +2807,7 @@ export class Controller {
             : `Claude CLI timed out after ${timeoutSec}s of inactivity`) +
           (sessionId ? ' (session saved — reply "continue" to resume seamlessly).' : '.')
         : isRateLimit
-          ? formatLimitFailure(accountLabel, now, detectedLimitUntil, detectedLimitType)
+          ? this.formatLimitFailure(accountLabel, now, detectedLimitUntil, detectedLimitType)
           : isAuthErr
             ? `Account "${accountLabel}" token was rejected (authentication failed). Re-sign in or switch accounts.`
             : redactAll(
@@ -2809,6 +2828,7 @@ export class Controller {
         durationMs: parsed?.durationMs,
         usage: parsed?.usage,
         error: clearError,
+        errorCode: execRes.timedOut ? 'timeout' : isRateLimit ? 'rate_limit' : isAuthErr ? 'auth' : undefined,
       };
     }
 

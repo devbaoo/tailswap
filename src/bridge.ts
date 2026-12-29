@@ -434,6 +434,20 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
         return fresh;
       };
 
+      // If all Claude accounts are already limited, return HTTP 429 before starting SSE/JSON
+      // so upstream gateways (e.g. agy-byom) can immediately fall through to another provider.
+      const preflightLimitErr = controller.getPreflightLimitError();
+      if (preflightLimitErr) {
+        sendJson(429, {
+          error: {
+            message: redactTokens(preflightLimitErr),
+            type: 'rate_limit_error',
+            code: 'rate_limit_exceeded',
+          },
+        });
+        return;
+      }
+
       if (stream) {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -503,6 +517,16 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
 
       try {
         const runRes = await executeWithSessionReuse();
+        if (!runRes.ok && runRes.errorCode === 'rate_limit') {
+          sendJson(429, {
+            error: {
+              message: redactTokens(runRes.error || 'All Claude accounts are currently out of usage.'),
+              type: 'rate_limit_error',
+              code: 'rate_limit_exceeded',
+            },
+          });
+          return;
+        }
         const text = redactTokens(
           runRes.ok
             ? runRes.result || ''
