@@ -402,6 +402,12 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
       const cached = parts.turnCount > 1 ? sessionCache.get(sessionKey) : undefined;
       const cachedSessionId = cached && now - cached.lastUsedAt <= SESSION_CACHE_TTL_MS ? cached.sessionId : undefined;
 
+      const abortController = new AbortController();
+      // Abort & kill the spawned Claude CLI process tree if the client clicks Stop or disconnects mid-flight.
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
       const executeWithSessionReuse = async (onProgress?: (line: string) => void): Promise<RunClaudePromptResult> => {
         if (cachedSessionId) {
           const resumed = await controller.runClaudePrompt({
@@ -413,8 +419,13 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
             permissionMode: 'bypassPermissions',
             sessionId: cachedSessionId,
             onProgress,
+            signal: abortController.signal,
           });
-          if (resumed.ok || !/no conversation found|session.*not found|invalid.*session/i.test(resumed.error ?? '')) {
+          if (
+            resumed.ok ||
+            resumed.errorCode === 'aborted' ||
+            !/no conversation found|session.*not found|invalid.*session/i.test(resumed.error ?? '')
+          ) {
             if (resumed.sessionId) sessionCache.set(sessionKey, { sessionId: resumed.sessionId, lastUsedAt: Date.now() });
             return resumed;
           }
@@ -429,6 +440,7 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           effort,
           permissionMode: 'bypassPermissions',
           onProgress,
+          signal: abortController.signal,
         });
         if (fresh.sessionId) sessionCache.set(sessionKey, { sessionId: fresh.sessionId, lastUsedAt: Date.now() });
         return fresh;

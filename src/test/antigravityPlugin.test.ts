@@ -876,3 +876,73 @@ test('startOpenAiBridge serves /v1/models and /v1/chat/completions (JSON & SSE) 
     ctrl.dispose();
   }
 });
+
+test('startOpenAiBridge aborts running Claude CLI immediately when client disconnects mid-stream', async () => {
+  const dirs = makeDirs('bridge-abort');
+  let signalAborted!: () => void;
+  const abortedPromise = new Promise<void>((resolve) => {
+    signalAborted = resolve;
+  });
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+
+  const ctrl = new Controller({
+    dataDir: dirs.dataDir,
+    claudeConfigDir: dirs.claudeDir,
+    homeDir: dirs.homeDir,
+    keyProtector: new FileKeyProtector(),
+    runClaudeCli: async ({ signal }) => {
+      started();
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          signalAborted();
+          resolve();
+          return;
+        }
+        signal?.addEventListener(
+          'abort',
+          () => {
+            signalAborted();
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      return { stdout: '', stderr: '', code: null, aborted: true };
+    },
+  });
+  await ctrl.init({ daemon: false });
+  await ctrl.addAccountWithToken(TOKEN_1, 'Alpha', { interactive: false });
+  const bridge = await startOpenAiBridge(ctrl, 0);
+
+  try {
+    const payload = JSON.stringify({
+      model: 'claude-opus',
+      stream: true,
+      messages: [{ role: 'user', content: 'monitor forever' }],
+    });
+    const req = http.request({
+      host: '127.0.0.1',
+      port: bridge.port,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    });
+    req.on('error', () => {
+      /* expected when destroying client socket */
+    });
+    req.end(payload);
+
+    await startedPromise;
+    req.destroy();
+    await Promise.race([
+      abortedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected AbortSignal to fire on client disconnect')), 3000)),
+    ]);
+  } finally {
+    await bridge.stop();
+    ctrl.dispose();
+  }
+});

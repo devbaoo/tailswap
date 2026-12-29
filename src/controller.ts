@@ -194,7 +194,7 @@ export type ClaudeEffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ClaudePromptMode = 'auto' | 'build' | 'plan' | 'review' | 'raw';
 
 const PONYTAIL_BUILD_PROMPT =
-  'Ponytail senior-dev mode: plan briefly internally and implement directly—never pause in plan mode waiting for approval. Solve the entire task with the smallest complete diff. Before editing, read only the touched code and grep callers, tests, fixtures, and exports it affects; check what could break. Reuse existing codebase helpers, stdlib, or installed deps—no unrequested features, abstractions, wrappers, or boilerplate. Fix bug root causes once in shared code. Never cut trust-boundary validation, data-loss error handling, or security. Leave a small test or assert check for non-trivial new logic. Reply concisely in the user language: files changed, verification result, and 1 line noting anything skipped or risky.';
+  'Ponytail senior-dev mode: plan briefly internally and implement directly—never pause in plan mode waiting for approval. Never block in long sleep/polling loops waiting for external jobs—inspect current state once and report immediately. Solve the entire task with the smallest complete diff. Before editing, read only the touched code and grep callers, tests, fixtures, and exports it affects; check what could break. Reuse existing codebase helpers, stdlib, or installed deps—no unrequested features, abstractions, wrappers, or boilerplate. Fix bug root causes once in shared code. Never cut trust-boundary validation, data-loss error handling, or security. Leave a small test or assert check for non-trivial new logic. Reply concisely in the user language: files changed, verification result, and 1 line noting anything skipped or risky.';
 
 const PONYTAIL_PLAN_PROMPT =
   'Ponytail planning mode: inspect only relevant files and callers first, then produce the smallest complete plan that solves the core requirement with zero over-engineering or speculative layers. List exact files to touch, root cause or approach, edge cases and risks (data loss, broken callers, security), and verification steps. Reuse existing codebase patterns and stdlib. Skip filler; reply concisely in the user language and end with 1 line on scope deliberately excluded.';
@@ -248,6 +248,7 @@ export interface RunClaudePromptOptions {
   maxBudgetUsd?: number;
   timeoutSeconds?: number;
   onProgress?: (line: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface ClaudeUsageStats {
@@ -270,7 +271,7 @@ export interface RunClaudePromptResult {
   durationMs?: number;
   usage?: ClaudeUsageStats;
   error?: string;
-  errorCode?: 'rate_limit' | 'auth' | 'timeout';
+  errorCode?: 'rate_limit' | 'auth' | 'timeout' | 'aborted';
 }
 
 export interface ClaudeCliExecResult {
@@ -279,6 +280,7 @@ export interface ClaudeCliExecResult {
   code: number | null;
   timedOut?: boolean;
   timedOutReason?: 'idle' | 'hard';
+  aborted?: boolean;
 }
 
 export type ClaudeCliRunner = (opts: {
@@ -288,6 +290,7 @@ export type ClaudeCliRunner = (opts: {
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   onProgress?: (line: string) => void;
+  signal?: AbortSignal;
 }) => Promise<ClaudeCliExecResult>;
 
 export interface ControllerOptions {
@@ -2695,13 +2698,44 @@ export class Controller {
       if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
       else delete env.CLAUDE_CODE_OAUTH_TOKEN;
 
+      if (opts.signal?.aborted) {
+        return {
+          ok: false,
+          result: '',
+          sessionId,
+          accountId: cur?.id,
+          accountLabel,
+          model,
+          attempts: attempt - 1,
+          switchedAccounts,
+          error: 'Request cancelled by client.',
+          errorCode: 'aborted',
+        };
+      }
+
       this.log.info(
         `Running Claude CLI (${model ?? 'default'}, effort=${effort}, mode=${resolvedMode}${useMcp ? '' : ', lean-mcp'}) on "${accountLabel}" (attempt ${attempt}/${maxAttempts}) in ${cwd}.`,
       );
       opts.onProgress?.(`Running ${model ?? 'claude'} (${effort}, ${resolvedMode}) on ${accountLabel}…`);
       const execRes = this.runClaudeCliFn
-        ? await this.runClaudeCliFn({ claudePath, args, cwd, env, timeoutMs, onProgress: opts.onProgress })
-        : await this.defaultRunClaudeCli({ claudePath, args, cwd, env, timeoutMs, onProgress: opts.onProgress });
+        ? await this.runClaudeCliFn({ claudePath, args, cwd, env, timeoutMs, onProgress: opts.onProgress, signal: opts.signal })
+        : await this.defaultRunClaudeCli({ claudePath, args, cwd, env, timeoutMs, onProgress: opts.onProgress, signal: opts.signal });
+
+      if (execRes.aborted || opts.signal?.aborted) {
+        this.log.info(`Cancelled Claude CLI run on "${accountLabel}" (client disconnected).`);
+        return {
+          ok: false,
+          result: '',
+          sessionId,
+          accountId: cur?.id,
+          accountLabel,
+          model,
+          attempts: attempt,
+          switchedAccounts,
+          error: 'Request cancelled by client.',
+          errorCode: 'aborted',
+        };
+      }
 
       const parsed = parseClaudeJsonOutput(execRes.stdout);
       if (parsed?.sessionId) sessionId = parsed.sessionId;
@@ -2864,7 +2898,11 @@ export class Controller {
     env: NodeJS.ProcessEnv;
     timeoutMs: number;
     onProgress?: (line: string) => void;
+    signal?: AbortSignal;
   }): Promise<ClaudeCliExecResult> {
+    if (opts.signal?.aborted) {
+      return Promise.resolve({ stdout: '', stderr: '', code: null, aborted: true });
+    }
     return new Promise((resolve) => {
       const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(opts.claudePath);
       const child = isWinCmd
@@ -2889,24 +2927,44 @@ export class Controller {
       let stderr = '';
       let done = false;
       let idleTimer: NodeJS.Timeout | undefined;
-      const finish = (code: number | null, timedOut = false, timedOutReason?: 'idle' | 'hard') => {
+      const terminateTree = () => {
+        const pid = child.pid;
+        if (process.platform === 'win32' && pid && pid > 0) {
+          execFile(system32('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {
+            try {
+              child.kill();
+            } catch {
+              /* ignore */
+            }
+          });
+          return;
+        }
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+      };
+      const onAbort = () => {
+        terminateTree();
+        finish(null, false, undefined, true);
+      };
+      const finish = (code: number | null, timedOut = false, timedOutReason?: 'idle' | 'hard', aborted = false) => {
         if (done) return;
         done = true;
+        opts.signal?.removeEventListener('abort', onAbort);
         if (idleTimer) clearTimeout(idleTimer);
         clearTimeout(hardTimer);
         if (lineBuf.trim()) inspectLine(lineBuf);
         const parts = [lastSessionLine, lastAssistantLine, lastErrorOrLimitLine, lastResultLine].filter(Boolean);
         const finalStdout = parts.length > 0 ? parts.join('\n') : stdoutTail;
-        resolve({ stdout: finalStdout, stderr, code, timedOut, timedOutReason });
+        resolve({ stdout: finalStdout, stderr, code, timedOut, timedOutReason, aborted });
       };
       const killChild = (reason: 'idle' | 'hard') => {
-        try {
-          child.kill();
-        } catch {
-          /* ignore */
-        }
+        terminateTree();
         finish(null, true, reason);
       };
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
       // Inactivity watchdog: resets on every stream-json event. If 300s pass silently,
       // check whether a subprocess (e.g. Blender, Python/SAM2, pip, FFmpeg) is still running
       // before killing—so heavy renders/installs are never interrupted mid-work.
