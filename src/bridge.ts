@@ -4,6 +4,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { AnthropicNativeBridge, AnthropicTransport, OpenAiChatRequest } from './anthropicBridge';
 import { ClaudeEffortLevel, ClaudeUsageStats, Controller, RunClaudePromptResult } from './controller';
 import { redactTokens } from './core';
 
@@ -323,12 +324,26 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   });
 }
 
+export interface BridgeOptions {
+  port?: number;
+  anthropicTransport?: AnthropicTransport;
+}
+
 /**
  * Starts a loopback-only (127.0.0.1) OpenAI-compatible HTTP bridge for agy-byom.
- * Routes /v1/chat/completions to Controller.runClaudePrompt() with full TailSwap auto-switch,
- * lean CLI flags, Ponytail/Review modes, and configurable Thinking effort.
+ * Routes /v1/chat/completions through Native Anthropic API (default — real-time streaming,
+ * Antigravity-native tool_calls, multimodal vision, prompt caching, and auto-switch) with
+ * automatic fallback to Claude Code CLI mode when configured or needed.
  */
-export async function startOpenAiBridge(controller: Controller, port: number = DEFAULT_BRIDGE_PORT): Promise<BridgeHandle> {
+export async function startOpenAiBridge(
+  controller: Controller,
+  portOrOpts: number | BridgeOptions = DEFAULT_BRIDGE_PORT,
+): Promise<BridgeHandle> {
+  const port = typeof portOrOpts === 'number' ? portOrOpts : (portOrOpts.port ?? DEFAULT_BRIDGE_PORT);
+  const nativeBridge = new AnthropicNativeBridge(
+    controller,
+    typeof portOrOpts === 'object' ? portOrOpts.anthropicTransport : undefined,
+  );
   // Reuse Claude Code CLI sessions (--resume) across turns of the same conversation so Anthropic's
   // prompt cache hits 80-95% instead of rebuilding from scratch on every reply.
   const sessionCache = new Map<string, { sessionId: string; lastUsedAt: number }>();
@@ -458,6 +473,30 @@ export async function startOpenAiBridge(controller: Controller, port: number = D
           },
         });
         return;
+      }
+
+      // Native Anthropic API mode (default): real-time SSE token streaming, Antigravity-native tool_calls,
+      // direct multimodal images, 90-97% prompt caching, and automatic multi-account failover.
+      // Automatically falls back to Claude CLI mode if bridgeMode='cli', or if tests injected runClaudeCli without a custom transport.
+      const useNativeApi =
+        controller.configStore.get().bridgeMode !== 'cli' &&
+        (typeof portOrOpts === 'object' && portOrOpts.anthropicTransport
+          ? true
+          : !controller.hasCustomCliRunner());
+      if (useNativeApi) {
+        const nativeRes = await nativeBridge.handleChatCompletion({
+          body: body as OpenAiChatRequest,
+          cliModel,
+          displayModel,
+          effort,
+          stream,
+          id,
+          created,
+          res,
+          signal: abortController.signal,
+          sendJson,
+        });
+        if (nativeRes.handled) return;
       }
 
       if (stream) {

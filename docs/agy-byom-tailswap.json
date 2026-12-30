@@ -15,7 +15,7 @@
           "alias": "claude-sonnet",
           "name": "Claude Sonnet (TailSwap)",
           "enabled": true,
-          "inputs": ["text"],
+          "inputs": ["text", "image"],
           "reasoning": true,
           "thinking": {
             "mode": "anthropic-adaptive",
@@ -32,7 +32,7 @@
           "alias": "claude-opus",
           "name": "Claude Opus (TailSwap)",
           "enabled": true,
-          "inputs": ["text"],
+          "inputs": ["text", "image"],
           "reasoning": true,
           "thinking": {
             "mode": "anthropic-adaptive",
@@ -49,7 +49,7 @@
           "alias": "claude-haiku",
           "name": "Claude Haiku (TailSwap)",
           "enabled": true,
-          "inputs": ["text"],
+          "inputs": ["text", "image"],
           "reasoning": true,
           "thinking": {
             "mode": "anthropic-adaptive",

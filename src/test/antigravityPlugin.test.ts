@@ -946,3 +946,136 @@ test('startOpenAiBridge aborts running Claude CLI immediately when client discon
     ctrl.dispose();
   }
 });
+
+test('Native Anthropic API bridge translates tools/images/cache, streams tool_calls, and fails over on HTTP 429', async () => {
+  const { Readable } = await import('stream');
+  const { buildAnthropicPayload } = await import('../anthropicBridge');
+
+  // 1. Verify OpenAI -> Anthropic translation (system prefix, tools, tool_result, image, cache_control, thinking)
+  const payload = buildAnthropicPayload(
+    {
+      model: 'claude-sonnet',
+      messages: [
+        { role: 'system', content: 'You are helpful.' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Look at this image' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } },
+          ],
+        },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'call_1', content: 'console.log(1)' },
+      ],
+      tools: [{ type: 'function', function: { name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+    },
+    'claude-sonnet-5-6',
+    'high',
+    true,
+  ) as {
+    system: Array<{ text: string; cache_control?: { type: string } }>;
+    tools: Array<{ name: string; cache_control?: { type: string } }>;
+    messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    thinking?: { type: string; budget_tokens: number };
+  };
+
+  assert.match(payload.system[0].text, /Claude Code/);
+  assert.equal(payload.system[payload.system.length - 1].cache_control?.type, 'ephemeral');
+  assert.equal(payload.tools[0].name, 'read_file');
+  assert.equal(payload.tools[0].cache_control?.type, 'ephemeral');
+  assert.equal(payload.messages[0].content[1].type, 'image');
+  assert.equal(payload.messages[1].content[0].type, 'tool_use');
+  assert.equal(payload.messages[2].content[0].type, 'tool_result');
+  assert.equal((payload.messages[2].content[0] as { cache_control?: { type: string } }).cache_control?.type, 'ephemeral');
+  assert.equal(payload.thinking?.budget_tokens, 10240);
+
+  // 2. Live bridge test: Account 1 hits HTTP 429 -> auto-switches to Account 2 -> streams thinking + tool_calls + usage
+  const dirs = makeDirs('native-api-bridge');
+  const ctrl = new Controller({
+    dataDir: dirs.dataDir,
+    claudeConfigDir: dirs.claudeDir,
+    homeDir: dirs.homeDir,
+    keyProtector: new FileKeyProtector(),
+  });
+  await ctrl.init({ daemon: false });
+  await ctrl.addAccountWithToken(TOKEN_1, 'Alpha', { interactive: false });
+  await ctrl.addAccountWithToken('sk-ant-oat01-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2222', 'Beta', { interactive: false });
+
+  let postAttempts = 0;
+  const bridge = await startOpenAiBridge(ctrl, {
+    port: 0,
+    anthropicTransport: async (opts) => {
+      if (opts.method === 'GET' && opts.path.startsWith('/v1/models')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          stream: Readable.from([JSON.stringify({ data: [{ id: 'claude-sonnet-5-6' }, { id: 'claude-opus-5-6' }] })]),
+          abort: () => {},
+        };
+      }
+      postAttempts++;
+      if (postAttempts === 1) {
+        return {
+          statusCode: 429,
+          headers: { 'retry-after': '60' },
+          stream: Readable.from([JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'rate limited' } })]),
+          abort: () => {},
+        };
+      }
+      const sse = [
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 4900, cache_creation_input_tokens: 0 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Checking file...' } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_abc', name: 'read_file' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"src/app.ts"}' } })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 42 } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ];
+      return { statusCode: 200, headers: {}, stream: Readable.from(sse), abort: () => {} };
+    },
+  });
+
+  try {
+    const reqPayload = JSON.stringify({
+      model: 'claude-sonnet',
+      stream: true,
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: {} } } }],
+      messages: [{ role: 'user', content: 'Read src/app.ts' }],
+    });
+    const resText = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: bridge.port,
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(reqPayload) },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+        },
+      );
+      req.on('error', reject);
+      req.end(reqPayload);
+    });
+
+    assert.equal(resText.status, 200);
+    assert.equal(postAttempts, 2, 'must auto-switch on HTTP 429 and retry on Beta');
+    assert.equal(ctrl.getViewPayload().accounts.find((a) => a.current)?.label, 'Beta');
+    assert.ok(resText.text.includes('Checking file...'));
+    assert.ok(resText.text.includes('"name":"read_file"'));
+    assert.ok(resText.text.includes('src/app.ts'));
+    assert.ok(resText.text.includes('"finish_reason":"tool_calls"'));
+    assert.ok(resText.text.includes('"cached_tokens":4900'));
+    assert.ok(resText.text.includes('data: [DONE]'));
+  } finally {
+    await bridge.stop();
+    ctrl.dispose();
+  }
+});

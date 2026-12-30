@@ -2559,6 +2559,18 @@ export class Controller {
     return `Account "${failedLabel}" hit its ${kind}${resetStr ? ` (resets at ${resetStr})` : ''}. No backup Claude account is available right now.`;
   }
 
+  hasCustomCliRunner(): boolean {
+    return Boolean(this.runClaudeCliFn);
+  }
+
+  /** Returns active account metadata + OAuth token for the loopback Native API bridge. */
+  async getActiveBridgeAuth(): Promise<{ account: Account | undefined; accountLabel: string; token: string | undefined }> {
+    const account = this.currentAccount();
+    const accountLabel = account?.label ?? (this.usingMode() === 'login' ? 'Claude Code /login' : 'External token');
+    const token = await this.activeAccountTokenForChild();
+    return { account, accountLabel, token };
+  }
+
   /**
    * Returns a human-readable rate-limit message if the active account is already limited
    * and no backup account can be auto-switched to. Used by the OpenAI bridge to return HTTP 429

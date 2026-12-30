@@ -196,6 +196,7 @@ export class StateStore {
 export type AfterSwitchMode = 'continue' | 'notify' | 'none';
 
 export type DefaultEffortSetting = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type BridgeModeSetting = 'api' | 'cli';
 
 export interface PluginConfig {
   autoSwitch: boolean;
@@ -209,6 +210,7 @@ export interface PluginConfig {
   checkForUpdates: boolean;
   autoUpdate: boolean;
   bridgePort: number;
+  bridgeMode: BridgeModeSetting;
   switchLogins: boolean;
   useInTerminals: boolean;
   fallbackCooldownMinutes: number;
@@ -227,6 +229,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   checkForUpdates: true,
   autoUpdate: true,
   bridgePort: 24189,
+  bridgeMode: 'api',
   switchLogins: true,
   useInTerminals: true,
   fallbackCooldownMinutes: 60,
@@ -268,6 +271,7 @@ export function normalizeConfig(raw: unknown): PluginConfig {
       typeof o.bridgePort === 'number' && Number.isInteger(o.bridgePort) && o.bridgePort >= 0 && o.bridgePort <= 65535
         ? o.bridgePort
         : DEFAULT_CONFIG.bridgePort,
+    bridgeMode: o.bridgeMode === 'cli' ? 'cli' : 'api',
     switchLogins: typeof o.switchLogins === 'boolean' ? o.switchLogins : DEFAULT_CONFIG.switchLogins,
     useInTerminals: typeof o.useInTerminals === 'boolean' ? o.useInTerminals : DEFAULT_CONFIG.useInTerminals,
     fallbackCooldownMinutes: cooldown,
